@@ -15,6 +15,174 @@ function useLanguage(value) {
   return choice;
 }
 
+// Motion helpers. Every effect falls back to an instant state change when the
+// user prefers reduced motion or WAAPI is unavailable.
+const HOVER_INTENT_MS = 280;
+const motionQuery = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+const motionReduced = () => Boolean(motionQuery && motionQuery.matches);
+
+function animateEl(el, frames, options) {
+  if (!el || motionReduced() || typeof el.animate !== "function") return null;
+  try { return el.animate(frames, options); } catch (e) { return null; }
+}
+
+// Rolling digits: a changed digit swaps in place. The old glyph slides out and
+// fades while the new one glides in from the opposite edge (direction follows the
+// value) and settles; the two opacities always sum to 1, so a column is never
+// empty and no reel of in-between digits ever shows. Columns align from the
+// right and the hidden strut is the final digit itself, so column width, baseline
+// and glyph size match the settled text exactly.
+function rollNumber(el, fromText, toText, { duration = 520, stagger = 28 } = {}) {
+  if (!el) return;
+  const from = String(fromText ?? ""), to = String(toText ?? "");
+  if (from === to || motionReduced() || typeof el.animate !== "function" || typeof el.createEl !== "function") {
+    el.textContent = to;
+    return;
+  }
+  const fromChars = Array.from(from), toChars = Array.from(to);
+  const fromNum = parseFloat(from.replace(/[^0-9.]/g, "")), toNum = parseFloat(to.replace(/[^0-9.]/g, ""));
+  const down = Number.isFinite(fromNum) && Number.isFinite(toNum) && toNum < fromNum;
+  el.textContent = "";
+  el.classList.add("sj-roll");
+  const offset = fromChars.length - toChars.length;
+  const rise = "translateY(calc(var(--sj-cell,1em) * -.82))";
+  const sink = "translateY(calc(var(--sj-cell,1em) * .82))";
+  const outTo = down ? sink : rise;
+  const inFrom = down ? rise : sink;
+  const easing = "cubic-bezier(.16,.84,.24,1)";
+  let column = 0, pending = 0;
+  const finish = () => {
+    pending -= 1;
+    if (pending > 0) return;
+    el.classList.remove("sj-roll");
+    el.textContent = to;
+  };
+  for (let i = 0; i < toChars.length; i++) {
+    const target = toChars[i];
+    const index = i + offset;
+    const source = index >= 0 ? fromChars[index] : null;
+    if (!/[0-9]/.test(target)) { el.createEl("b", { text: target }); continue; }
+    // A brand-new leading digit rolls in from zero unless it is zero itself.
+    const start = source === null ? (target === "0" ? target : "0") : source;
+    if (!/[0-9]/.test(start) || start === target) { el.createEl("b", { text: target }); continue; }
+    const col = el.createEl("b", { cls: "sj-roll-col" });
+    col.createEl("b", { cls: "sj-roll-strut", text: target });
+    const clip = col.createEl("b", { cls: "sj-roll-clip" });
+    const oldFace = clip.createEl("b", { cls: "sj-roll-face sj-roll-old", text: start });
+    const newFace = clip.createEl("b", { cls: "sj-roll-face sj-roll-new", text: target });
+    const timing = { duration, delay: Math.min(column, 6) * stagger, easing, fill: "both" };
+    const out = animateEl(oldFace, [{ transform: "translateY(0)", opacity: 1 }, { transform: outTo, opacity: 0 }], timing);
+    const inn = animateEl(newFace, [{ transform: inFrom, opacity: 0 }, { transform: "translateY(0)", opacity: 1 }], timing);
+    column += 1;
+    if (out && inn) { pending += 1; inn.onfinish = finish; }
+  }
+  if (!pending) { el.classList.remove("sj-roll"); el.textContent = to; }
+}
+
+// Pointer-reactive 3D tilt with a damped per-frame lerp so the card settles softly.
+// `delay` lets a hover-open motion (e.g. the magnet straightening) finish before tilt arms.
+function attachTilt(el, { max = 6, perspective = 820, delay = 0 } = {}) {
+  if (!el || typeof el.addEventListener !== "function") return;
+  let rect = null, raf = 0, timer = 0, inside = false, armed = false, tx = 0, ty = 0, cx = 0, cy = 0;
+  const win = () => el.ownerDocument.defaultView;
+  const apply = () => {
+    el.style.transform = "perspective(" + perspective + "px) rotateX(" + cy.toFixed(2) + "deg) rotateY(" + cx.toFixed(2) + "deg)";
+    el.style.setProperty("--sj-tilt-x", (cx / max).toFixed(3));
+    el.style.setProperty("--sj-tilt-y", (-cy / max).toFixed(3));
+  };
+  const stop = () => {
+    armed = false; cx = 0; cy = 0;
+    el.style.transform = "";
+    el.style.removeProperty("--sj-tilt-x");
+    el.style.removeProperty("--sj-tilt-y");
+    el.classList.remove("is-tilting");
+  };
+  const tick = () => {
+    raf = 0;
+    cx += (tx - cx) * .16;
+    cy += (ty - cy) * .16;
+    if (Math.abs(tx - cx) < .03 && Math.abs(ty - cy) < .03) {
+      cx = tx; cy = ty;
+      if (inside) apply();
+      else stop();
+      return;
+    }
+    apply();
+    raf = win().requestAnimationFrame(tick);
+  };
+  const schedule = () => { if (armed && !raf) raf = win().requestAnimationFrame(tick); };
+  const arm = () => {
+    timer = 0;
+    if (!inside) return;
+    armed = true;
+    el.classList.add("is-tilting");
+    if (tx || ty) schedule();
+  };
+  const enter = e => {
+    if (e.pointerType === "touch" || motionReduced()) return;
+    rect = el.getBoundingClientRect();
+    inside = true;
+    if (delay > 0) { if (!timer) timer = win().setTimeout(arm, delay); }
+    else arm();
+  };
+  el.addEventListener("pointerenter", enter);
+  el.addEventListener("pointermove", e => {
+    if (e.pointerType === "touch" || motionReduced()) return;
+    if (!rect) enter(e);
+    if (!rect || !rect.width || !rect.height) return;
+    const px = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width - .5) * 2));
+    const py = Math.max(-1, Math.min(1, ((e.clientY - rect.top) / rect.height - .5) * 2));
+    tx = px * max;
+    ty = -py * max;
+    schedule();
+  });
+  const release = () => {
+    inside = false; rect = null; tx = 0; ty = 0;
+    if (timer) { win().clearTimeout(timer); timer = 0; }
+    if (!raf && !cx && !cy) { if (armed || el.style.transform || el.classList.contains("is-tilting")) stop(); return; }
+    schedule();
+  };
+  el.addEventListener("pointerleave", release);
+  el.addEventListener("pointercancel", release);
+  el.addEventListener("blur", release, true);
+}
+
+// Light celebration burst: a handful of paper bits that arc up, drop and fade.
+function burstConfetti(target, { count = 12 } = {}) {
+  if (motionReduced() || typeof document === "undefined") return;
+  const el = target && typeof target.getBoundingClientRect === "function" ? target : null;
+  const rect = el ? el.getBoundingClientRect() : target;
+  if (!rect || !rect.width || !rect.height) return;
+  const doc = el?.ownerDocument || document;
+  const layer = doc.body.createDiv({ cls: "sj-confetti-layer" });
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const colors = ["#278650", "#478cd4", "#d4a138", "#9368cc", "#299f9d", "#dc7460"];
+  for (let i = 0; i < count; i++) {
+    const bit = layer.createEl("i");
+    const size = 4 + Math.random() * 3.5;
+    const round = Math.random() < .35;
+    bit.style.left = cx + "px";
+    bit.style.top = cy + "px";
+    bit.style.width = size.toFixed(1) + "px";
+    bit.style.height = (round ? size : size * (.5 + Math.random() * .4)).toFixed(1) + "px";
+    bit.style.background = colors[i % colors.length];
+    bit.style.borderRadius = round ? "50%" : "1px";
+    const angle = -Math.PI / 2 + (Math.random() - .5) * Math.PI * 1.1;
+    const dist = 30 + Math.random() * 54;
+    const dx = Math.cos(angle) * dist * 1.1, dy = Math.sin(angle) * dist;
+    const drop = 26 + Math.random() * 36;
+    const spin = Math.round((Math.random() - .5) * 320);
+    const move = (x, y) => "translate(-50%,-50%) translate(" + x.toFixed(1) + "px," + y.toFixed(1) + "px)";
+    animateEl(bit, [
+      { transform: move(0, 0) + " rotate(0deg) scale(.4)", opacity: 1 },
+      { transform: move(dx * .7, dy * .7) + " rotate(" + Math.round(spin * .55) + "deg) scale(1)", opacity: 1, offset: .5 },
+      { transform: move(dx, dy + drop) + " rotate(" + spin + "deg) scale(.65)", opacity: 0 }
+    ], { duration: 560 + Math.random() * 280, delay: Math.random() * 45, easing: "cubic-bezier(.2,.65,.3,1)", fill: "forwards" });
+  }
+  setTimeout(() => layer.remove(), 1000);
+}
+
 function renderLanguageSetting(tab) {
   const plugin = tab.toolbar.plugin;
   new Setting(tab.containerEl)
@@ -193,7 +361,7 @@ function report(error) {
 }
 
 function button(parent, label, run, options = {}) {
-  const b = parent.createEl("button", { cls: options.cls || "sj-link", attr: {type:"button","aria-label":label,title:label} });
+  const b = parent.createEl("button", { cls: options.cls || "sj-link", attr: {type:"button","aria-label":label} });
   if (options.icon) setIcon(b.createSpan({cls:"sj-icon"}), options.icon);
   if (!options.iconOnly) b.createSpan({text:label});
   b.onclick = async ev => {
@@ -1662,7 +1830,7 @@ function checkinSchedulePicker(form,goal,today) {
       const due = cycleOffset(rule,date)<rule.active;
       const day = i===0 ? t("今天","Today") : Number(date.slice(5,7))+"/"+Number(date.slice(8));
       const title = date+" "+weekdayLabel((new Date(date).getUTCDay()+6)%7)+" · "+(due?t("打卡","Check in"):t("休息","Rest"));
-      const cell = grid.createDiv({cls:due ? "is-due" : "is-rest",attr:{title,"aria-label":title}});
+      const cell = grid.createDiv({cls:due ? "is-due" : "is-rest",attr:{"aria-label":title}});
       cell.createSpan({text:day});
       cell.createEl("b",{text:due ? t("打卡","On") : t("休","Rest")});
     }
@@ -2224,6 +2392,7 @@ function habitTabs(parent,items,current,change) {
     const btn = habitButton(tabs,label,icon,() => change(value));
     btn.setAttr("aria-pressed",String(current === value));
   }
+  return tabs;
 }
 function habitFocus(container) {
   const el = container.ownerDocument.activeElement;
@@ -2369,6 +2538,7 @@ class MagnetFinishModal extends Modal {
     const next=MAGNET_FINISHES.find(f=>f.at>at);
     const hero=root.createDiv({cls:"sj-h-showcase"});
     goalMagnet(hero,goal);
+    attachTilt(hero,{max:5});
     const info=hero.createDiv();
     info.createEl("strong",{text:goal.name});
     const remaining=next && next.at-count;
@@ -2543,7 +2713,7 @@ class StickerBackModal extends Modal {
       const row = this.files.createDiv({cls:"sj-back-note"});
       const link = button(row,file?.basename || unavailable,() => open(path),{icon:file ? "file-text" : "file-question"});
       link.disabled = !file;
-      if (file) link.title = file.path;
+      if (file) link.setAttr("aria-label", file.path);
       remove(row,() => { this.notes = this.notes.filter(n => n!==path); this.renderFiles(); });
     }
   }
@@ -2747,7 +2917,12 @@ function wireStickerClicks(pin,date,view) {
     const current = system.goals.find(g => g.id === goal.id);
     if (!system.live || !current || !checkinDue(current,date)) return;
     if (date > checkinToday()) return system.openDay(date);
-    if (goal.checks.includes(date) === current.checks.includes(date)) await system.markGoal(current,date,view);
+    if (goal.checks.includes(date) === current.checks.includes(date)) {
+      const completing = !current.checks.includes(date);
+      const spot = completing ? el.getBoundingClientRect() : null;
+      await system.markGoal(current,date,view);
+      if (completing) burstConfetti(spot);
+    }
   };
   el.onmousedown = event => { if (event.detail === 2) pin.cancelClick(); };
   el.ondblclick = flip;
@@ -2773,7 +2948,7 @@ function createMagnetBoard(cell,planned,date,week,view) {
     const label = date+" · "+goal.name+" · "+(future ? t("查看计划","View schedule") : done ? t("取消打卡","Undo check-in") : date===today ? t("打卡","Check in") : t("补打卡","Log past check-in"));
     const pin = {goal,seed};
     const hint = goal.backs?.[date] ? t("双击查看背面记录","Double-click to view entry") : t("双击翻到背面","Double-click to write on back");
-    const btn = pin.el = el.createEl("button",{cls:"sj-h-button sj-m-pin",attr:{type:"button",title:label+"\n"+hint,"aria-label":label+" · "+hint}});
+    const btn = pin.el = el.createEl("button",{cls:"sj-h-button sj-m-pin",attr:{type:"button","aria-label":label+" · "+hint}});
     if (goal.backs?.[date]) btn.addClass("has-back");
     wireStickerClicks(pin,date,view);
     btn.setAttr("aria-pressed",String(done));
@@ -2886,6 +3061,11 @@ class InsightPanel {
     this.offset = 0;
     this.metric = "count";
     this.year = null;
+    this.prev = {};
+    this.metricSwitch = false;
+    this.trendState = null;
+    this.trendPill = null;
+    this.pillObserver = null;
   }
   async open(row,modal) {
     checkAccess(this.app,row.path);
@@ -2995,6 +3175,7 @@ class InsightPanel {
   }
   draw() {
     const parent = this.root;
+    const soft = this.metricSwitch;
     const scroll = this.view.contentEl.scrollTop;
     const focus = habitFocus(parent);
     parent.empty();
@@ -3005,18 +3186,21 @@ class InsightPanel {
     const newLabel=t("新建笔记","New notes");
     this.controls(parent,start,end);
     const totals = parent.createDiv({cls:"sj-r-summary"});
-    const metric = (name,value,unit,rows) => {
+    const metric = (key,name,value,unit,rows) => {
       const item = rows?.length ? habitButton(totals,t("查看"+name+" · "+rows.length+"篇","View "+name+" · "+rows.length),null,
         () => this.showFiles(name,rows),"sj-r-stat",true) : totals.createDiv({cls:"sj-r-stat"});
       item.createSpan({text:name});
       const number = item.createDiv();
-      number.createEl("strong",{text:insightNumber(value)});
+      const strong = number.createEl("strong");
+      const text = insightNumber(value);
+      rollNumber(strong,this.prev["stat:"+key] ?? "0",text);
+      this.prev["stat:"+key] = text;
       if (!uiEnglish) number.createSpan({text:unit});
     };
-    metric(newLabel,created.length,"篇",created);
-    metric(t("正文字数","Word count"),insightWords(created),"字");
-    metric(t("创作天数","Writing days"),new Set(created.map(r=>r.created)).size,"天");
-    metric(t("日均新建","Notes per day"),+(created.length/insightDays(start,end)).toFixed(2),"篇");
+    metric("new",newLabel,created.length,"篇",created);
+    metric("words",t("正文字数","Word count"),insightWords(created),"字");
+    metric("days",t("创作天数","Writing days"),new Set(created.map(r=>r.created)).size,"天");
+    metric("perday",t("日均新建","Notes per day"),+(created.length/insightDays(start,end)).toFixed(2),"篇");
     if (!this.rows.length) {
       const empty=parent.createDiv({cls:"sj-r-onboard"});
       habitIcon(empty,"notebook-text");
@@ -3024,11 +3208,11 @@ class InsightPanel {
       message.createEl("strong",{text:t("还没有可统计的笔记","No notes yet")});
       message.createDiv({text:t("创建一篇 Markdown 笔记后，这里会自动更新。","Create a Markdown note to see it here.")});
     }
-    this.heatmap(parent,Number(end.slice(0,4)));
+    this.heatmap(parent,Number(end.slice(0,4)),!soft);
     if (this.rows.length) {
       const charts=parent.createDiv({cls:"sj-r-charts"});
-      this.trend(charts,start,end,created);
-      this.distribution(charts,created);
+      this.trend(charts,start,end,created,soft);
+      this.distribution(charts,created,soft);
       const recent=parent.createDiv({cls:"sj-r-recent"});
       const head=recent.createDiv({cls:"sj-h-row"});
       head.createEl("h3",{text:t("最近新建的笔记","Recent notes")});
@@ -3036,11 +3220,12 @@ class InsightPanel {
       for (const row of created.slice(0,5)) this.link(recent,row);
       if (!created.length) recent.createDiv({cls:"sj-h-empty",text:t("这个时间段没有新建笔记。","No new notes in this period.")});
     }
+    this.metricSwitch=false;
     this.view.contentEl.scrollTop=scroll;
     restoreHabitFocus(parent,focus);
   }
 
-  heatmap(parent,fallback) {
+  heatmap(parent,fallback,wave) {
     const y=this.year || fallback;
     const current=Number(this.today.slice(0,4));
     const start=y+"-01-01", end=y+"-12-31";
@@ -3056,9 +3241,11 @@ class InsightPanel {
     const change=year=>{ this.year=year; this.draw(); };
     habitArrow(arrows,t("热力图上一年","Previous heatmap year"),-1,()=>change(y-1),y<=1900);
     const back=habitButton(arrows,y+t(" 年",""),null,()=>change(current),"sj-r-year");
-    back.title=t("回到今年","Back to this year");
+    back.setAttr("aria-label",t("回到今年","Back to this year"));
     habitArrow(arrows,t("热力图下一年","Next heatmap year"),1,()=>change(y+1),y>=current);
     const grid=activityGrid(card,start,end);
+    if (wave) grid.addClass("sj-r-wave");
+    const pad=(new Date(start).getUTCDay()+6)%7;
     const foot=card.createDiv({cls:"sj-h-row sj-r-heatfoot"});
     const summary=t(y+" 年共新建 "+insightNumber(rows.length)+" 篇 · 活跃 "+grouped.size+" 天",
       reportCount(rows.length,"note")+" created in "+y+" · "+reportCount(grouped.size,"active day"));
@@ -3073,13 +3260,16 @@ class InsightPanel {
     for (let day=0;day<count;day++) {
       const date=insightISO(startMS+day*86400000);
       if (date>this.today) {
-        grid.createSpan({cls:"sj-r-future",attr:{title:date+t(" · 尚未到来"," · Upcoming")}});
+        grid.createSpan({cls:"sj-r-future",attr:{"aria-label":date+t(" · 尚未到来"," · Upcoming")}});
         continue;
       }
       const list=grouped.get(date) || [];
       const level=max<=8 ? Math.ceil(4*list.length/Math.max(4,max)) : Math.ceil(4*Math.log1p(list.length)/Math.log1p(max));
       const label=date+" · "+t("新建 "+list.length+" 篇笔记",reportCount(list.length,"note")+" created");
       const tile=habitButton(grid,label,null,()=>this.showFiles(label,list),"sj-r-day sj-r-l"+level,true);
+      // A diagonal wave: delay grows with row + column, capped so the far corner stays close.
+      const slot=pad+day;
+      tile.style.setProperty("--sj-wave-delay",Math.min((slot%7+Math.floor(slot/7))*9,480)+"ms");
       tile.dataset.date=date;
       if (!list.length) tile.setAttr("aria-disabled","true");
       if (date===this.today) tile.setAttr("aria-current","date");
@@ -3092,13 +3282,13 @@ class InsightPanel {
   }
 
 
-  trend(parent,start,end,created) {
+  trend(parent,start,end,created,soft) {
     const {unit,items}=insightTrend(start,end,created);
     const panel=parent.createDiv({cls:"sj-r-panel sj-r-trend"});
     const head=panel.createDiv({cls:"sj-h-row"});
     head.createEl("h3",{text:t("笔记增长","Note growth")});
-    habitTabs(head,[["count",t("篇数","Notes")],["words",t("字数","Words")]],
-      this.metric,key=>{this.metric=key;this.draw();});
+    const tabs=habitTabs(head,[["count",t("篇数","Notes")],["words",t("字数","Words")]],
+      this.metric,key=>{ if (key!==this.metric) this.metricSwitch=true; this.metric=key; this.draw(); });
     const words=this.metric==="words";
     const unitText=t(words ? "字":"篇","");
     const footer=panel.createDiv({cls:"sj-r-series"});
@@ -3106,9 +3296,15 @@ class InsightPanel {
     const total=words?insightWords(created):created.length;
     const row=footer.createSpan();
     row.createEl("i",{cls:"sj-r-color0"});
-    row.createSpan({text:label+" "+insightNumber(total)+unitText});
+    row.createSpan({text:label+" "});
+    const totalEl=row.createSpan();
+    const totalText=insightNumber(total)+unitText;
+    rollNumber(totalEl,this.prev["trend:total"] ?? "0",totalText);
+    this.prev["trend:total"]=totalText;
     const hint=footer.createSpan({text:reportInterval(unit)});
     if (!total) {
+      this.trendState=null;
+      this.trendPill=null;
       panel.createDiv({cls:"sj-h-empty",text:words?t("这段时间没有可统计的正文。","No text to count in this period."):t("这段时间还没有记录。","No activity in this period.")});
       return;
     }
@@ -3125,6 +3321,7 @@ class InsightPanel {
       guide.createSpan({text:value>=1000 ? +(value/1000).toFixed(1)+"k" : String(value)});
     }
     const stride=Math.ceil(items.length/6);
+    const pcts=[],fills=[];
     items.forEach((item,i)=>{
       const slot=plot.createDiv({cls:"sj-r-slot"});
       const dates=item.start===item.end ? item.start : item.start+" — "+item.end;
@@ -3132,14 +3329,68 @@ class InsightPanel {
       const text=dates+" · "+summary;
       const bar=habitButton(slot,text,null,()=>this.showFiles(text,item.created),"sj-r-bar sj-r-color0",true);
       if (!item.value) bar.setAttr("aria-disabled","true");
-      bar.createEl("i").style.height=100*item.value/max+"%";
+      const fill=bar.createEl("i");
+      const pct=100*item.value/max;
+      fill.style.height=pct+"%";
+      pcts.push(pct);
+      fills.push(fill);
       bar.onmouseenter=bar.onfocus=()=>hint.setText(item.label+" · "+summary);
       bar.onmouseleave=bar.onblur=()=>hint.setText(reportInterval(unit));
       if (i%stride===0) slot.createSpan({text:item.label});
     });
+    const prev=this.trendState;
+    if (soft && prev && prev.pcts.length===pcts.length) {
+      fills.forEach((fill,i)=>{
+        const from=prev.pcts[i], to=pcts[i];
+        if (to<.01 || Math.abs(from-to)<.01) return;
+        // Scale the new bar from the old height so the switch reads as one damped resize.
+        animateEl(fill,[{transform:"scaleY("+(from/to)+")"},{transform:"scaleY(1)"}],
+          {duration:520,easing:"cubic-bezier(.25,1.12,.35,1)",delay:Math.min(i*10,160),fill:"backwards"});
+      });
+    } else {
+      plot.addClass("sj-r-grow");
+      plot.querySelectorAll(".sj-r-slot").forEach((slot,i)=>slot.style.setProperty("--sj-bar-delay",Math.min(i*22,300)+"ms"));
+    }
+    this.trendState={pcts};
+    this.pill(tabs,soft);
   }
 
-  distribution(parent,rows) {
+  // Sliding pill behind the active metric tab. Geometry comes from the buttons,
+  // previous geometry from the previous draw, so the switch reads as one damped slide.
+  pill(tabs,soft) {
+    this.pillObserver?.disconnect();
+    this.pillObserver=null;
+    tabs.addClass("sj-h-pill");
+    const mark=tabs.createEl("i",{cls:"sj-h-pill-mark"});
+    const place=animate=>{
+      const btn=tabs.querySelector('.sj-h-button[aria-pressed="true"]');
+      if (!tabs.isConnected || !btn) return false;
+      const tr=tabs.getBoundingClientRect(), br=btn.getBoundingClientRect();
+      if (!br.width) return false;
+      const next={x:br.left-tr.left-tabs.clientLeft,y:br.top-tr.top-tabs.clientTop,w:br.width,h:br.height};
+      const prev=this.trendPill;
+      this.trendPill=next;
+      mark.style.width=next.w+"px";
+      mark.style.height=next.h+"px";
+      mark.style.transform="translate("+next.x+"px,"+next.y+"px)";
+      if (animate && prev && (prev.w!==next.w || prev.x!==next.x)) {
+        animateEl(mark,[
+          {transform:"translate("+prev.x+"px,"+prev.y+"px) scaleX("+(prev.w/next.w)+")"},
+          {transform:"translate("+next.x+"px,"+next.y+"px)"}
+        ],{duration:440,easing:"cubic-bezier(.3,1.22,.34,1)"});
+      }
+      return true;
+    };
+    if (!place(soft)) tabs.ownerDocument.defaultView?.requestAnimationFrame(()=>place(false));
+    const win=tabs.ownerDocument.defaultView;
+    if (win?.ResizeObserver) {
+      this.pillObserver=new win.ResizeObserver(()=>{ if (tabs.isConnected) place(false); });
+      this.pillObserver.observe(tabs);
+      for (const btn of tabs.querySelectorAll(".sj-h-button")) this.pillObserver.observe(btn);
+    }
+  }
+
+  distribution(parent,rows,soft) {
     const panel=parent.createDiv({cls:"sj-r-panel sj-r-mix"});
     const head=panel.createDiv({cls:"sj-h-row"});
     head.createEl("h3",{text:t("字数分布","Word distribution")});
@@ -3149,6 +3400,7 @@ class InsightPanel {
     group.onchange=()=>{
       this.groupBy=group.value;
       this.app.saveLocalStorage(NOTE_GROUP_KEY,this.groupBy);
+      this.metricSwitch=true;
       this.draw();
     };
     const grouped=insightGroups(rows,this.groupBy);
@@ -3164,7 +3416,9 @@ class InsightPanel {
       .sort((a,b)=>b.value-a.value);
     const palette=["#278650","#478cd4","#d4a138","#9368cc","#299f9d","#dc7460","#63758e","#a68b74"];
     const body=panel.createDiv({cls:"sj-r-types"});
+    if (!soft) body.addClass("sj-loading");
     const ring=body.createDiv({cls:"sj-r-ring"});
+    if (!soft) ring.addClass("sj-loading");
     const legend=body.createDiv();
     const stops=[];
     let offset=0;
@@ -3178,14 +3432,18 @@ class InsightPanel {
       const text=name+" · "+amount+" · "+pct.toFixed(1)+"%";
       const row=habitButton(legend,text,null,()=>this.showFiles(text,group),"sj-r-category",true);
       row.style.setProperty("--category",color);
+      row.style.setProperty("--row-delay",Math.min(i*26,240)+"ms");
       row.createEl("i");
       row.createSpan({text:name});
       row.createEl("b",{text:amount});
       row.createEl("small",{text:+pct.toFixed(1)+"%"});
     });
-    ring.style.backgroundImage="conic-gradient("+stops.join(",")+")";
+    ring.style.setProperty("--sj-ring","conic-gradient("+stops.join(",")+")");
     const label=ring.createDiv();
-    label.createEl("strong",{text:insightNumber(total)});
+    const strong=label.createEl("strong");
+    const totalText=insightNumber(total);
+    rollNumber(strong,this.prev["dist:total"] ?? "0",totalText);
+    this.prev["dist:total"]=totalText;
     label.createSpan({text:t("字","words")});
   }
 }
@@ -3321,7 +3579,7 @@ class ProjectPanel {
       const btn = habitButton(list,row.path,null,()=>this.select(row,btn,true),"sj-p-item",true);
       btn.setAttr("aria-pressed",String(row===selected));
       btn.dataset.status=projectTone(row.status);
-      btn.title=row.path+" · "+reportStatusLabel(row.status);
+      btn.setAttr("aria-label",row.path+" · "+reportStatusLabel(row.status));
       btn.createSpan({cls:"sj-p-dot"});
       const label=btn.createSpan();
       label.createEl("strong",{text:row.title});
@@ -3407,7 +3665,7 @@ class ProjectPanel {
     const head = host.createDiv({cls:"sj-p-head"});
     const title = head.createDiv();
     const filename = habitButton(title,row.title,null,()=>this.positions.open(row.file,row.file),"sj-p-title");
-    filename.title = t("打开项目原文","Open project note")+" · "+row.path;
+    filename.setAttr("aria-label", t("打开项目原文","Open project note")+" · "+row.path);
     habitIcon(filename,"arrow-up-right");
     title.createDiv({cls:"sj-p-directory",text:row.directory || t("根目录","Vault root")});
     const status = habitButton(head,reportStatusLabel(row.status),null,event=>this.statusMenu(row,event),"sj-p-status");
@@ -3444,7 +3702,7 @@ class ProjectPanel {
       habitIcon(this.resumeBox,"bookmark");
       this.resumeBox.createSpan({text:where});
     }
-    this.resume.title = t("继续阅读 · ","Resume at · ")+where;
+    this.resume.setAttr("aria-label", t("继续阅读 · ","Resume at · ")+where);
   }
   async continueProject() {
     const {row,materials,timeline} = this.data;
@@ -3461,7 +3719,7 @@ class ProjectPanel {
       for (const entry of entries.slice(shown,shown+10)) {
         const btn=habitButton(list,entry.when+" "+entry.text.slice(0,80),null,()=>
           this.positions.open(row.file,row.file,entry.line),"sj-p-event",true);
-        btn.title=t("在原文中查看","View in project note");
+        btn.setAttr("aria-label", t("在原文中查看","View in project note"));
         const when = entry.when || t("未注明日期","Undated");
         btn.createEl("time",{text:when.startsWith(this.today) ? t("今天","Today")+when.slice(10) : when});
         btn.createSpan({text:plainExcerpt(entry.text)});
@@ -3507,7 +3765,7 @@ class ProjectPanel {
           const title=text ? plainExcerpt(text) : duplicates.has(file.basename) ? file.path :
             key==="attachments" ? file.name : file.basename;
           const btn = habitButton(box,title,icon,()=>this.positions.open(row.file,file,line),"sj-p-resource");
-          btn.title=title+"\n"+file.path;
+          btn.setAttr("aria-label", title+"\n"+file.path);
         }
         shown += 5;
         if (shown<items.length) {
@@ -3606,7 +3864,7 @@ class CheckinReportView extends ItemView {
     return this.refresh();
   }
   renderReportTabs(page) {
-    const nav=page.createDiv({cls:"sj-r-tabs",attr:{role:"group","aria-label":this.getDisplayText()}});
+    const nav=page.createDiv({cls:"sj-r-tabs",attr:{role:"group"}});
     for (const [key,,icon] of REPORT_SECTIONS) {
       const b=habitButton(nav,reportSectionLabel(key),icon,()=>this.switchSection(key),"sj-r-tab");
       b.setAttr("aria-pressed",String(key===this.section));
@@ -3826,7 +4084,7 @@ class CheckinReportView extends ItemView {
     summary.createEl("b",{text:reportDays(stats.fullDays)});
     summary.createSpan({text:current ? t("月内连续","Streak this month") : t("月末连续","Month-end streak")});
     summary.createEl("b",{text:reportDays(stats.current)});
-    summary.title = t("仅统计截至今天的计划。计划日完成任一项即延续，休息日跳过。","Includes plans through today. Complete any goal on a scheduled day to keep the streak. Rest days are skipped.");
+    summary.setAttr("aria-label", t("仅统计截至今天的计划。计划日完成任一项即延续，休息日跳过。","Includes plans through today. Complete any goal on a scheduled day to keep the streak. Rest days are skipped."));
 
     const calendar = page.createDiv({cls:"sj-h-calendar"});
     const names = calendar.createDiv({cls:"sj-h-weeks"});
@@ -3867,7 +4125,7 @@ class CheckinReportView extends ItemView {
         else if (done.length === planned.length) habitIcon(top,"check");
         else top.createEl("small",{text:done.length+"/"+planned.length});
         boards.push(createMagnetBoard(cell,planned,d,Math.floor(i/7),this));
-        tile.title = label+"\n"+planned.map(g => (done.includes(g) ? "✓ " : "○ ")+g.name).join("\n");
+        tile.setAttr("aria-label", label+"\n"+planned.map(g => (done.includes(g) ? "✓ " : "○ ")+g.name).join("\n"));
       }
     }
     habitKeyGrid(grid,items,7,chosen || items.at(-1));
@@ -3927,7 +4185,7 @@ class CheckinReportView extends ItemView {
           const mark = tape.createSpan();
           if (part.planned) {
             mark.style.setProperty("--amount",Math.round(part.done*100/part.planned)+"%");
-            mark.title = part.start+(part.end!==part.start ? t(" 至 "," to ")+part.end : "")+" · "+part.done+"/"+part.planned+t(" 次","");
+            mark.setAttr("aria-label", part.start+(part.end!==part.start ? t(" 至 "," to ")+part.end : "")+" · "+part.done+"/"+part.planned+t(" 次",""));
           } else mark.addClass("sj-h-rest");
         }
       }
@@ -4018,6 +4276,7 @@ class CheckinReportView extends ItemView {
         ()=>this.system.showFinishes(goal.id),"sj-h-collect",true);
       if (!unlockedAt(goal)) btn.addClass("is-locked");
       goalMagnet(btn,goal);
+      attachTilt(btn,{max:14,perspective:520,delay:180});
       btn.createSpan({cls:"sj-h-collect-name",text:label});
       btn.createSpan({cls:"sj-h-collect-status",text:status});
     }
@@ -4037,7 +4296,7 @@ class CheckinReportView extends ItemView {
       summary.createSpan({text:t("完成率 ","Completion ")+habitPercent(stats)});
       if (end>=this.today && !goal.archived) {
         summary.createSpan({text:t("本期连续 "+stats.current+" 次","Period streak "+stats.current),
-          attr:{title:t("本期连续打卡次数，跳过休息日","Current streak in this period, excluding rest days")}});
+          attr:{"aria-label":t("本期连续打卡次数，跳过休息日","Current streak in this period, excluding rest days")}});
       }
       summary.createSpan({text:t("最长连续 "+stats.best+" 次","Best streak "+stats.best)});
     } else summary.createSpan({text:t("本期没有计划","No check-ins scheduled")});
@@ -4050,7 +4309,7 @@ class CheckinReportView extends ItemView {
       const label=goal.name+" · "+d.date+" · "+labels[state]+(entry?" · "+labels.back:"");
       const action=entry?t(" · 查看记录"," · Read entry"):d.planned?t(" · 写下记录"," · Add entry"):"";
       const tile=grid.createEl("button",{cls:"sj-h-button sj-r-day sj-h-footday",
-        attr:{type:"button",title:label+action,"aria-label":label}});
+        attr:{type:"button","aria-label":label+action}});
       tile.dataset.date=d.date;
       tile.dataset.state=state;
       if (entry) tile.addClass("has-back");
@@ -4128,7 +4387,7 @@ class CheckinReportView extends ItemView {
       item.createSpan({text:label});
       item.createEl("b",{text:reportDays(value)});
     }
-    summary.title = t("按计划日统计，完成任意一项即可延续。未安排的日期不计入分母，也不会打断连续天数。","Complete any goal on a scheduled day to keep your streak. Unscheduled days do not affect the rate or break a streak.");
+    summary.setAttr("aria-label", t("按计划日统计，完成任意一项即可延续。未安排的日期不计入分母，也不会打断连续天数。","Complete any goal on a scheduled day to keep your streak. Unscheduled days do not affect the rate or break a streak."));
     if (stats.planned) {
       this.plot(page,byDay);
       if (byDay.length>31) this.heatmap(page,byDay);
@@ -4284,8 +4543,11 @@ class CheckinDayModal extends Modal {
       const action = future ? t("尚未到期","Upcoming") : checked ? t("取消打卡","Undo check-in") :
         date < today ? t("补打卡","Log past check-in") : t("打卡","Check in");
       const row = body.createDiv({cls:"sj-back-task"});
-      const task = habitButton(row,goal.name+" · "+action,null,event => {
-        if (event.detail <= 1) return system.markGoal(goal,date,this);
+      const task = habitButton(row,goal.name+" · "+action,null,async event => {
+        if (event.detail > 1) return;
+        const spot = checked || future ? null : task.getBoundingClientRect();
+        await system.markGoal(goal,date,this);
+        if (spot) burstConfetti(spot);
       },"sj-h-task",true);
       task.disabled = future;
       task.setAttr("aria-pressed",String(checked));
@@ -4303,7 +4565,7 @@ class CheckinDayModal extends Modal {
     if (!future) {
       const footer = body.createDiv({cls:"sj-day-footer"});
       const write = habitButton(footer,t("写入当日日记","Write to daily note"),"notebook-pen",() => system.writeDay(date));
-      write.title = t("更新 "+date+" 日记中的打卡摘要。","Update the check-in summary in the daily note for "+date+".");
+      write.setAttr("aria-label", t("更新 "+date+" 日记中的打卡摘要。","Update the check-in summary in the daily note for "+date+"."));
     }
     body.scrollTop = scroll;
     restoreHabitFocus(body,focus);
@@ -4333,7 +4595,7 @@ class JournalHistory extends ItemView {
     this.contentEl.empty();
     const root = this.root = this.contentEl.createDiv({cls:"sj-root sj-history"});
     const header = root.createDiv({cls:"sj-history-bar"});
-    const modes = header.createEl("nav",{cls:"sj-history-modes",attr:{"aria-label":this.getDisplayText()}});
+    const modes = header.createEl("nav",{cls:"sj-history-modes",attr:{role:"group"}});
     this.modeButtons = new Map();
     for (const [mode,label,icon] of [["问题",t("问题","Questions"),"lightbulb"],["项目",t("项目","Projects"),"layers"]]) {
       this.modeButtons.set(mode,button(modes,label,() => {
@@ -4760,8 +5022,7 @@ class FolderBrowser extends Component {
       // the built-in sidebar toggle. Keep a narrow fallback for hidden tab bars.
       const tabs = [...root.querySelectorAll(".workspace-tab-header-container > .workspace-tab-header-container-inner")]
         .find(strip => strip.parentElement.offsetHeight > 0);
-      this.reopen.title = t("展开笔记列表 · ","Expand note list · ") + (this.folder.isRoot() ? this.app.vault.getName() : this.folder.name);
-      this.reopen.setAttr("aria-label",this.reopen.title);
+      this.reopen.setAttr("aria-label", t("展开笔记列表 · ","Expand note list · ") + (this.folder.isRoot() ? this.app.vault.getName() : this.folder.name));
       if (tabs) {
         if (tabs.previousElementSibling !== this.reopen) tabs.before(this.reopen);
       } else if (this.reopen.parentElement !== this.panel) this.panel.prepend(this.reopen);
@@ -5060,7 +5321,7 @@ class FolderBrowser extends Component {
     const files = folderNotes(folder,options.recursive).filter(f=>!hiddenPath(this.app,f.path));
     const entries = [];
     this.title.setText(folder.isRoot() ? this.app.vault.getName() : folder.name);
-    this.title.title = folder.path;
+    this.title.setAttr("aria-label", folder.path);
     this.panel.dataset.view = options.view;
     this.chips.empty();
     if (filter !== "all") button(this.chips,FILTERS[filter] + " ×",() => {
@@ -5316,7 +5577,7 @@ class FolderBrowser extends Component {
   renderRow({file,tags,pinned,preview},now) {
     const row = this.list.createDiv({cls:"sj-b-row",attr:{role:"listitem","data-path":file.path}});
     this.cards.set(file.path,row);
-    const open = row.createEl("button",{cls:"sj-b-open",attr:{type:"button",title:file.path,"aria-label":file.basename}});
+    const open = row.createEl("button",{cls:"sj-b-open",attr:{type:"button","aria-label":file.path}});
     open.createSpan({cls:"sj-b-name",text:file.basename});
     if (this.options.view === "cards") {
       open.createSpan({cls:"sj-b-preview",text:preview || t("空笔记","Empty note")});
@@ -5324,7 +5585,7 @@ class FolderBrowser extends Component {
     const details = open.createSpan({cls:"sj-b-meta"});
     const created = ["created","first"].includes(this.options.sort);
     const time = created ? file.stat.ctime : file.stat.mtime;
-    details.createEl("time",{text:listedDate(time,now),attr:{title:(created ? t("创建于 ","Created ") : t("更新于 ","Modified ")) + moment(time).format("YYYY-MM-DD HH:mm")}});
+    details.createEl("time",{text:listedDate(time,now),attr:{"aria-label":(created ? t("创建于 ","Created ") : t("更新于 ","Modified ")) + moment(time).format("YYYY-MM-DD HH:mm")}});
     if (file.parent !== this.folder) details.createSpan({cls:"sj-b-location",text:file.parent?.name || ""});
     if (tags.length) details.createSpan({cls:"sj-b-tags",text:tags.join("  ")});
     open.onclick = e => {
@@ -5346,6 +5607,15 @@ class FolderBrowser extends Component {
       e.stopPropagation();
       if (!this.selected.size) this.showFileMenu(file,row,more,e);
     };
+    // Hover intent: reveal the row actions only after the pointer rests on the row.
+    let hoverTimer = 0;
+    const stopHover = () => { if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = 0; } };
+    row.onpointerenter = e => {
+      if (e.pointerType === "touch") return;
+      stopHover();
+      hoverTimer = setTimeout(() => { hoverTimer = 0; row.addClass("is-hovered"); }, HOVER_INTENT_MS);
+    };
+    row.onpointerleave = row.onpointercancel = () => { stopHover(); row.removeClass("is-hovered"); };
   }
 
   highlightFile(file,scroll) {
@@ -5805,7 +6075,7 @@ class ToolLayoutDialog extends Modal {
       if (!keys.length) list.createDiv({cls:"sj-tools-empty",text:bar ? t("拖到这里常驻显示","Drop here to pin to the toolbar") : t("拖到这里放入更多菜单","Drop here to add to More")});
       keys.forEach((key,index) => {
         const tool = describeTool(this.app,key);
-        const row = list.createDiv({cls:"sj-tool-row",attr:{tabindex:"0",role:"listitem",title:tool.label}});
+        const row = list.createDiv({cls:"sj-tool-row",attr:{tabindex:"0",role:"listitem","aria-label":tool.label}});
         row.dataset.tool = key;
         const grip = row.createSpan({cls:"sj-tools-grip"});
         setIcon(grip,"grip-vertical");
@@ -6174,7 +6444,7 @@ class TextStyleDialog extends Modal {
             [t("黄","Yellow"),"#dca515"],[t("绿","Green"),"#24976b"],[t("蓝","Blue"),"#4285dc"],[t("紫","Purple"),"#9761dc"]]) {
           const val = value && key === "background-color" ? value + "55" : value;
           const swatch = group.createEl("button",{attr:{type:"button","aria-label":name+" · "+label,
-            title:label,"aria-pressed":String((this.style[key] || "") === val)}});
+            "aria-pressed":String((this.style[key] || "") === val)}});
           if (value) swatch.style.setProperty("--sj-swatch",value);
           else setIcon(swatch,"ban");
           swatch.onclick = () => {
@@ -6317,7 +6587,7 @@ class MoreTools {
           if (query && !(item.label + " " + key).toLocaleLowerCase().includes(query)) continue;
           const pinned = bar.includes(key);
           const row = list.createDiv({cls:"sj-tools-option"});
-          const run = row.createEl("button",{cls:"sj-tools-run",attr:{type:"button",title:item.label}});
+          const run = row.createEl("button",{cls:"sj-tools-run",attr:{type:"button","aria-label":item.label}});
           run.onmousedown = ev => ev.preventDefault();
           toolIcon(run.createSpan({cls:"sj-tool-icon"}),item.icon);
           run.createSpan({cls:"sj-tool-name",text:item.label});
@@ -6932,7 +7202,7 @@ class FolderPrivacy extends Component {
       if ((badge?.dataset.state||"")===badgeState && (!badge || badge.lang===t("zh","en"))) continue;
       badge?.remove();
       if (state) {
-        const icon=row.createSpan({cls:"sj-guard-badge",attr:{"data-state":badgeState,title:pending?t("需要核对，文件夹可能含明文。请解锁以继续。","This folder may contain unencrypted files. Unlock it to review them."):(encrypted?t("文件加密 · ","Encryption · "):t("访问密码 · ","Access password · "))+(closed?t("已锁定，点击解锁","Locked. Click to unlock."):t("已解锁，右键可重新锁定","Unlocked. Right-click to lock again."))}});
+        const icon=row.createSpan({cls:"sj-guard-badge",attr:{"data-state":badgeState,"aria-label":pending?t("需要核对，文件夹可能含明文。请解锁以继续。","This folder may contain unencrypted files. Unlock it to review them."):(encrypted?t("文件加密 · ","Encryption · "):t("访问密码 · ","Access password · "))+(closed?t("已锁定，点击解锁","Locked. Click to unlock."):t("已解锁，右键可重新锁定","Unlocked. Right-click to lock again."))}});
         icon.lang=t("zh","en");
         setIcon(icon,pending?"triangle-alert":encrypted?(closed?"shield":"shield-check"):(closed?"lock":"lock-open"));
       }
@@ -7361,11 +7631,11 @@ class PrivateSpace extends FileView {
     for (const btn of root.querySelectorAll(".sj-space-tools button")) {
       const names = [["新建私密笔记","New private note"],["修改空间密码","Change space password"],
         ["删除当前笔记","Delete current note"],["立即锁定","Lock now"]];
-      const pair = names.find(n => n.includes(btn.title));
+      const pair = names.find(n => n.includes(btn.getAttribute("aria-label")));
       if (!pair) continue;
-      btn.title=t(...pair);
-      btn.setAttr("aria-label",btn.title);
-      if (btn.classList.contains("sj-space-lock")) btn.lastElementChild.setText(btn.title);
+      const next = t(...pair);
+      btn.setAttr("aria-label",next);
+      if (btn.classList.contains("sj-space-lock")) btn.lastElementChild.setText(next);
     }
     if (this.saved === this.version) this.status?.setText(t("已加密保存","Saved and encrypted"));
     root.querySelector('input[type="search"]')?.oninput?.();
