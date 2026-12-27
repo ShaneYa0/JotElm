@@ -1,6 +1,6 @@
 # JotElm
 
-[简体中文](./README.zh-CN.md) · [Download](https://github.com/ShaneYa0/JotElm/releases/latest) · [Install](#install) · [Check-ins](#check-ins) · [Projects](#projects) · [Notes](#notes) · [Folder protection](#folder-protection)
+[简体中文](./README.zh-CN.md) · [Download](https://github.com/ShaneYa0/JotElm/releases/latest) · [Install](#install) · [Check-ins](#check-ins) · [Items](#items) · [Notes](#notes) · [Folder protection](#folder-protection)
 
 **Track habits, resume projects, and find notes by date in Obsidian.** JotElm works with your existing folders and Markdown files. It runs offline without an account.
 
@@ -15,7 +15,7 @@ Obsidian desktop 1.8.7+ · English and Simplified Chinese · [MIT](./LICENSE)
 1. Download [main.js](https://github.com/ShaneYa0/JotElm/releases/latest/download/main.js), [manifest.json](https://github.com/ShaneYa0/JotElm/releases/latest/download/manifest.json), and [styles.css](https://github.com/ShaneYa0/JotElm/releases/latest/download/styles.css) from the [latest release](https://github.com/ShaneYa0/JotElm/releases/latest).
 2. Create `.obsidian/plugins/roadmap-journal/` inside your vault and put all three files directly inside it. The folder name matches JotElm’s plugin ID.
 3. Restart Obsidian. Enable **JotElm** under **Settings → Community plugins**.
-4. Click **JotElm reports** in the left sidebar or run **Open JotElm reports** from the command palette. Choose **Check-ins**, **Projects**, or **Notes**.
+4. Click **JotElm reports** in the left sidebar or run **Open JotElm reports** from the command palette. Choose **Items**, **Notes**, or **Check-ins**.
 
 **Updating?** Back up and keep `data.json`. Replace only the three release files, then reload the plugin. See [Data and backups](#data-and-backups) before moving to another device.
 
@@ -40,20 +40,21 @@ Open **Check-ins → Manage goals → New goal**. For two training days followed
 
 - **Sticker journal** lets you search entries by date, goal, or text. Filter by goal to read one habit’s history.
 - **Review → Habit activity** shows the last 52 weeks or a calendar year. Click a scheduled day to open its entry. Rest days do not break a streak or count as misses.
-- **Review → Sticker collection** unlocks a new finish at **1, 7, 30, 100, and 365** total check-ins per goal. Past check-ins count. Pick a favorite or automatically use the latest finish.
+- **Review → Sticker collection** counts the days you checked in for each habit, including past entries. Unlock Classic on day **1**, Gloss at **7**, Silver at **30**, Gold at **90**, Platinum at **180**, Diamond at **270**, and Anniversary at **365**. The days needn’t be consecutive. Hover to preview any finish, including locked designs. Pick a favorite or automatically use the latest finish.
 - In the goal editor, choose **Change** to explore Classic, Porcelain, and Postage stickers, or **Upload** a PNG, JPEG, or WebP image up to 8 MB and 16 megapixels. JotElm saves a 96 × 96 copy.
 
 A completed check-in cannot move into the future or replace another completion. JotElm blocks a move if both dates have entries. Deleting an occurrence also deletes its entry after confirmation. Linked notes and image files stay in the vault.
 
 </details>
 
-## Projects
+## Items
 
-In **Projects**, click **+** to start a project or set `type: project` on an existing note. Here’s how `City Photobook.md` could begin.
+Click **+** in **Items**. Choose **Long-term** for an ongoing project or **Short-term** for a goal with a deadline. Existing notes with `type: project` still work. Here’s how `City Photobook.md` could begin.
 
 ```yaml
 ---
-type: project
+type: item
+group: long
 status: in progress
 next: Choose 12 photos for the first layout
 ---
@@ -63,15 +64,17 @@ next: Choose 12 photos for the first layout
 
 - Add `[[City Photobook]]` to `Shot list.md`. The note appears under **Related material** alongside linked questions, open tasks, and attachments.
 - Choose **Log progress** to append a dated entry under `## Progress and decisions` in the project note. Use the pencil to set your next step.
-- **Resume project** returns to your saved line in the last note you opened from the workspace. If this device has no saved position, JotElm opens the latest update or the project note.
+- **Resume item** returns to your saved line in the last note you opened from the workspace. If this device has no saved position, JotElm opens the latest update or the project note.
 
-Use the search box to find a project by name, folder, or next step. Click its status to pause it or mark it complete.
+Select any number of labels in the item editor, or leave them blank. Use **Manage labels** to rename, recolor, reorder or remove them, and to pick icons. Click a label under the item title to filter the list. Search also matches names, folders and next steps.
 
 ## Notes
 
 **Remember the date?** Click a green square on the **Notes** heatmap, then a title to open the original note.
 
 **Remember the folder?** Click it in the file explorer. Search titles, text, or tags in the middle pane without leaving your note. Choose **Cards** for previews or **Compact** for more titles.
+
+To hide the middle pane, turn off **Settings → JotElm → Enable folder note list**. Run **Add a quick note** to save an entry in a daily note for today or a past date.
 
 ![Sample note report with a creation heatmap, monthly growth, and word counts by folder.](./images/notes-en.png)
 
@@ -93,6 +96,7 @@ JotElm sends no telemetry. Include the hidden `.obsidian` folder in vault backup
 | What you save | Where it lives |
 | --- | --- |
 | Project steps and progress | The project’s Markdown file. |
+| Item labels | Notes store stable keys in `itemLabels` or `事项标签`. Label names, icons, colors and order live in the plugin’s `data.json`. Renaming or deleting a label updates JotElm without rewriting notes or changing Obsidian’s `tags`. |
 | Daily summaries | `Journal/YYYY-MM-DD.md` or `日记/YYYY-MM-DD.md` when you choose **Write to daily note**. Writing again updates that day’s summary. |
 | Goals, schedules, check-ins, and sticker entries | `.obsidian/plugins/roadmap-journal/data.json`. Entry text, linked file paths, and custom sticker thumbnails are stored **unencrypted**. |
 | Photos added to entries | New images go to the vault’s attachment location. Existing notes and images are linked in place. |

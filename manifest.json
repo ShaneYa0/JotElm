@@ -1,9 +1,9 @@
 {
   "id": "roadmap-journal",
   "name": "JotElm",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "minAppVersion": "1.8.7",
-  "description": "Browse notes, resume projects, track habits with a sticker calendar, and protect folders with a password or encryption.",
+  "description": "Organize projects and short-term goals, track habits, browse notes and protect folders.",
   "author": "ShaneYa0",
   "isDesktopOnly": true
 }

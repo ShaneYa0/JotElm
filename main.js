@@ -58,7 +58,7 @@ const JOURNALS = "日记";
 const NOTES = "03 资源";
 const sectionLabels = new Map([
   ["判断记录","Insights"],["进展与决定","Progress and decisions"],
-  ["打卡记录","Check-ins"]
+  ["打卡记录","Check-ins"],["随手记","Quick notes"]
 ]);
 
 // Reuse an existing journal across language changes. Do not rename or migrate vault data.
@@ -162,7 +162,157 @@ function projectTimeline(source) {
     } else entry.text += "\n"+line.trim();
   }
   finish();
-  return entries.reverse();
+  return entries.reverse().sort((a,b)=>b.when.localeCompare(a.when));
+}
+
+// Keep legacy internal project IDs so existing commands, folders and saved places still work.
+function selectNewItem(app,file) {
+  for (const leaf of app.workspace.getLeavesOfType(CHECKIN_REPORT)) {
+    const panel=leaf.view?.panels?.get("project");
+    if (!panel) continue;
+    panel.pendingFile=file;
+    panel.query=panel.filter=panel.labelFilter="";
+  }
+}
+const ITEM_TYPE = /^(项目|事项|project|item)$/i;
+const ITEM_GROUPS = ["long","short"];
+// Read old life logs in place without offering that group for new items.
+const STORED_ITEM_GROUPS = [...ITEM_GROUPS,"life"];
+const ITEM_CATEGORIES = ["work","study","fun","travel","life"];
+const ITEM_LABELS = {
+  long:["长期主线","Long-term"],short:["短期目标","Short-term"],life:["生活记录","Life log"],
+  ended:["已结束","Finished"]
+};
+const CATEGORY_LABELS = {
+  work:["工作","Work"],study:["学习","Study"],fun:["娱乐","Fun"],travel:["旅行","Travel"],
+  life:["生活","Life"]
+};
+const LABEL_DEFAULTS = {
+  Development:["开发","Development","code-xml","#2879dd"],
+  Product:["产品","Product","package","#7951cb"],
+  Design:["设计","Design","palette","#da4987"],
+  Operations:["运营","Operations","chart-no-axes-combined","#df7b17"],
+  Growth:["成长","Growth","sprout","#20945f"],
+  Personal:["个人","Personal","user-round","#0a9399"]
+};
+const LABEL_COLORS = ["#2879dd","#7951cb","#da4987","#df7b17","#20945f","#0a9399","#d54848","#847151","#66758a"];
+const LABEL_ICONS = [
+  "tag","code-xml","package","palette","chart-no-axes-combined","sprout","user-round","briefcase-business",
+  "folder","rocket","bug","terminal","database","globe","git-branch","layers",
+  "pen-line","book-open","graduation-cap","lightbulb","file-text","calendar-check","target","flag",
+  "users","message-circle","heart","star","coffee","gamepad-2","map-pin","house"
+];
+const labelName = label => label.name || t(...(LABEL_DEFAULTS[label.id] || CATEGORY_LABELS[label.id]));
+const labelKey = name => name.trim().normalize("NFKC").toLowerCase();
+function defaultItemLabels() {
+  const labels=Object.entries(LABEL_DEFAULTS).map(([id,[,,icon,color]])=>({id,icon,color}));
+  const icons=["briefcase-business","graduation-cap","gamepad-2","map-pin","coffee"];
+  // Existing categories stay visible on the items that explicitly used them.
+  ITEM_CATEGORIES.forEach((id,i)=>labels.push({id,legacy:true,icon:icons[i],color:LABEL_COLORS[i]}));
+  return {version:1,labels,removed:[]};
+}
+function validLabelLibrary(value) {
+  if (value?.version!==1 || !Array.isArray(value.labels) || !Array.isArray(value.removed)) return false;
+  const ids=new Set(value.removed);
+  for (const label of value.labels) {
+    if (!label || typeof label.id!=="string" || !label.id || ids.has(label.id) ||
+        !LABEL_ICONS.includes(label.icon) || !/^#[0-9a-f]{6}$/i.test(label.color) ||
+        (label.name!=null ? typeof label.name!=="string" || !label.name.trim() :
+          !Object.hasOwn(LABEL_DEFAULTS,label.id) && !ITEM_CATEGORIES.includes(label.id))) return false;
+    ids.add(label.id);
+  }
+  return true;
+}
+function itemLabelIds(fm) {
+  const key=itemField(fm,"labels");
+  if (Object.hasOwn(fm,key)) {
+    const raw=fm[key];
+    return [...new Set((Array.isArray(raw) ? raw : [raw]).filter(v=>typeof v==="string" && v.trim()))];
+  }
+  const old=fm[itemField(fm,"category")];
+  const id=ITEM_CATEGORIES.find(k=>[k,...CATEGORY_LABELS[k]].some(name=>labelKey(name)===labelKey(String(old||""))));
+  return id ? [id] : [];
+}
+function labelsFor(library,ids) {
+  const labels=library.labels.filter(l=>ids.includes(l.id));
+  // Preserve readable keys when a note is copied without the vault's label settings.
+  for (const id of ids) if (!library.removed.includes(id) && !labels.some(l=>l.id===id))
+    labels.push({id,name:id,icon:"tag",color:"#66758a"});
+  return labels;
+}
+const itemGroupLabel = key => t(...ITEM_LABELS[key]);
+const itemCategoryLabel = key => t(...CATEGORY_LABELS[key]);
+const itemEnded = row => ["已完成","已取消","已归档"].includes(row.status);
+const itemSection = row => itemEnded(row) ? "ended" : row.group;
+const ITEM_FIELDS = {
+  group:["分组","group","事项分组","itemgroup"],
+  category:["分类","category","事项分类","itemcategory"],
+  labels:["事项标签","itemlabels"],
+  start:["开始日期","start","开始时间","开始","startdate","started","startedat"],
+  due:["截止日期","due","截止时间","截止","duedate","deadline"],
+  completed:["完成日期","completed","结束日期","完成时间","结束时间","completeddate","completedat","completiondate","finishedat","finished","enddate","完成","done"],
+  cover:["封面","cover"],status:["状态","status"]
+};
+function itemDateKeys(fm) {
+  return Object.keys(fm).filter(k=>{
+    if (!ITEM_FIELDS.completed.includes(k.toLowerCase().replace(/[\s_-]/g,""))) return false;
+    const raw=fm[k];
+    if (typeof raw==="number" && raw<1e9) return false;
+    return !!InsightIndex.parseDate(typeof raw==="number" && raw<1e11 ? raw*1000 : raw);
+  });
+}
+function itemField(fm,field) {
+  const aliases = ITEM_FIELDS[field];
+  const keys = Object.keys(fm);
+  const matching = aliases.map(alias=>keys.find(k=>k.toLowerCase().replace(/[\s_-]/g,"")===alias)).filter(Boolean);
+  if (field==="completed") {
+    const dates=itemDateKeys(fm);
+    const dateKey=matching.find(k=>dates.includes(k));
+    if (dateKey) return dateKey;
+    const free=matching.find(k=>fm[k]==null || fm[k]==="");
+    if (free) return free;
+    const names=projectStatusKey(fm)==="状态" ? ["完成日期","完成时间"] : ["completed","completedDate","completionDate"];
+    return names.find(k=>!Object.hasOwn(fm,k)) || names[0];
+  }
+  return matching[0] || aliases[projectStatusKey(fm)==="状态" ? 0 : 1];
+}
+function itemMetadata(fm,dateOf,created,text) {
+  const value = field => text(fm[itemField(fm,field)]);
+  const match = (field,keys,labels) => {
+    const raw=value(field).toLowerCase();
+    return keys.find(k=>k===raw || labels[k].some(s=>s.toLowerCase()===raw));
+  };
+  const group = match("group",STORED_ITEM_GROUPS,ITEM_LABELS) || "long";
+  return {group,start:dateOf(ITEM_FIELDS.start) || created,due:dateOf(ITEM_FIELDS.due),cover:value("cover")};
+}
+
+function itemSpan(row,today,first,last) {
+  // A backdated entry can precede a note imported from another vault.
+  const start=first && (!row.start || first<row.start) ? first : row.start;
+  const end=row.completed || (itemEnded(row) || row.start>today ? row.start : today);
+  return {start,end:last && (!end || last>end) ? last : end};
+}
+
+function itemImage(app,source,raw) {
+  if (!raw || hiddenPath(app,source)) return;
+  const link = raw.trim().replace(/^!?\[\[|\]\]$/g,"").split("|")[0].trim();
+  if (!/\.(png|gif|jpe?g|webp|avif|bmp)$/i.test(link) || /^(?:[a-z]+:|\/\/)/i.test(link)) return;
+  const file = app.metadataCache.getFirstLinkpathDest?.(link,source) || app.vault.getAbstractFileByPath(link);
+  return file instanceof TFile && !hiddenPath(app,file.path) && !jefInternal(file.path) ? file : null;
+}
+
+function itemThumbnails(parent,app,source,text) {
+  const links = text.matchAll(/!\[\[([^\]\n]+)\]\]|!\[[^\]\n]*\]\(([^)\n]+)\)/g);
+  let strip;
+  for (const match of links) {
+    let path=match[1] || match[2];
+    if (match[2]) { try { path=decodeURIComponent(path); } catch { continue; } }
+    const file=itemImage(app,source,path);
+    if (!file) continue;
+    strip ??= parent.createSpan({cls:"sj-item-pics"});
+    strip.createEl("img",{attr:{loading:"lazy",src:app.vault.getResourcePath(file),alt:file.basename}});
+    if (strip.childElementCount===4) break;
+  }
 }
 
 const PROJECTS = "01 项目";
@@ -170,7 +320,7 @@ const QUESTIONS = NOTES + "/问题";
 function contextKind(file, cache) {
   if (/^(模板|04 归档|附件|Templates|04 Archive|Attachments)\//.test(file.path)) return "";
   const type = String(cache?.frontmatter?.类型 || cache?.frontmatter?.type || "").trim();
-  if (/^(项目|project)$/i.test(type)) return "项目";
+  if (ITEM_TYPE.test(type)) return "项目";
   if (/^(问题|question)$/i.test(type)) return "问题";
   if (file.path.startsWith(PROJECTS + "/")) return "项目";
   if (file.path.startsWith(QUESTIONS + "/")) return "问题";
@@ -228,7 +378,7 @@ class Journal extends Plugin {
       const page = this.contexts.get(file.path);
       if (!page) return;
       const mode = page.kind === "项目" ? "记进展" : "补判断";
-      menu.addItem(option => option.setTitle(actionLabel(mode)).setIcon("pencil").onClick(() => new ContinueModal(this,mode,page).open()));
+      menu.addItem(option => option.setTitle(page.group==="life" ? t("记一笔","Add entry") : actionLabel(mode)).setIcon("pencil").onClick(() => new ContinueModal(this,mode,page).open()));
     }));
     const vault = this.app.vault;
     this.registerEvent(vault.on("delete",file => this.forget(file.path)));
@@ -327,7 +477,7 @@ class Journal extends Plugin {
     if (!this.live || file.path !== path || this.contextReads.get(file) !== revision || this.app.vault.getAbstractFileByPath(path) !== file) return;
     const latest = latestEntry(text,kind === "问题" ? "判断记录" : "进展与决定");
     const fm = cache?.frontmatter || {};
-    this.contexts.set(path,{file,kind,text,latest,next:String(fm[nextField(fm)] || "")});
+    this.contexts.set(path,{file,kind,text,latest,group:kind==="项目" ? this.system.index.metadata(file,"project")?.group : undefined,next:String(fm[nextField(fm)] || "")});
     this.changed();
   }
   serialize(action) {
@@ -401,10 +551,14 @@ class ContinueModal extends Modal {
     const {mode,subject} = this;
     privacyByApp.get(this.app)?.popups?.add(this);
     const next = mode === "更新下一步";
-    this.setTitle(actionLabel(mode));
+    const life = subject.group==="life" && !next;
+    const label = life ? t("记一笔","Add entry") : actionLabel(mode);
+    this.setTitle(label);
     const form = this.contentEl.createEl("form",{cls:"sj-root sj-dialog"});
     form.createEl("p",{text:subject.file.basename});
-    const field = form.createEl("textarea",{attr:{rows:"4",required:"","aria-label":actionLabel(mode),placeholder:next ? t("下次回来时，从哪件具体的事开始？","What specific step will you start with next time?") : t("写下这次的新想法或进展…","Add an insight or a progress update…")}});
+    const date = mode==="记进展" ? form.createEl("label",{text:t("记录日期","Entry date")})
+      .createEl("input",{attr:{type:"date",min:"1900-01-01",max:checkinToday(),value:subject.completed && subject.completed<checkinToday() ? subject.completed : checkinToday(),required:""}}) : null;
+    const field = form.createEl("textarea",{attr:{rows:"4",required:"","aria-label":label,placeholder:life ? t("想记住什么？可以附上 ![[照片.jpg]]","What would you like to remember? Add ![[photo.jpg]] to include a photo.") : next ? t("下次回来时，从哪件具体的事开始？","What specific step will you start with next time?") : t("写下这次的新想法或进展…","Add an insight or a progress update…")}});
     if (next) {
       field.value = subject.next;
       field.required = false;
@@ -429,7 +583,9 @@ class ContinueModal extends Modal {
           });
         } else {
           const section = subject.kind === "问题" ? "判断记录" : "进展与决定";
-          const line = "- " + moment().format("YYYY-MM-DD HH:mm") + " · " + text.replace(/\n/g,"\n  ");
+          const day = date ? date.value : checkinToday();
+          if (!validCheckinDate(day) || day>checkinToday()) throw Error(t("请选择今天或过去的日期。","Choose today or an earlier date."));
+          const line = "- " + day + (day===checkinToday() ? " "+moment().format("HH:mm") : "") + " · " + text.replace(/\n/g,"\n  ");
           await this.app.vault.process(subject.file,source => {
             checkAccess(this.app,subject.file.path);
             return appendSection(source,section,line);
@@ -453,7 +609,7 @@ const CHECKIN_REPORT = "roadmap-journal-report";
 const HISTORY_VIEW = "roadmap-journal-history";
 const REPORT_SECTION_KEY = "roadmap-journal:report-section";
 const REPORT_SECTIONS = [
-  ["project","项目","folder-kanban","Projects","Project workspace"],
+  ["project","事项","layers","Items","Item workspace"],
   ["note","笔记","notebook-text","Notes","Note report"],
   ["checkin","打卡","calendar-check","Check-ins","Check-in report"]
 ];
@@ -463,7 +619,7 @@ function reportSectionLabel(key) {
 }
 function reportMenuLabel(key) {
   const section = REPORT_SECTIONS.find(([id]) => id === key);
-  return t(key==="project" ? "项目工作台" : section[1]+"报表",section[4]);
+  return t(key==="project" ? "事项工作台" : section[1]+"报表",section[4]);
 }
 const CHECKIN_WEEK = [1,2,3,4,5,6,7];
 const checkinToday = () => moment().format(dayFormat);
@@ -601,7 +757,7 @@ function editCheckinDay(goal,from,to) {
 }
 
 function checkinStats(goals,start,end) {
-  const result = {done:0,planned:0,activeDays:0,fullDays:0,best:0,current:0,days:[]};
+  const result = {done:0,planned:0,fullDays:0,best:0,current:0,days:[]};
   const today = checkinToday();
   if (!validCheckinDate(start) || !validCheckinDate(end) || start > end || start > today) return result;
   const stop = Date.parse(end > today ? today : end);
@@ -624,7 +780,6 @@ function checkinStats(goals,start,end) {
     result.planned += planned;
     if (done === planned) result.fullDays++;
     if (done) {
-      result.activeDays++;
       result.best = Math.max(result.best,++result.current);
     } else if (date < today) result.current = 0;
   }
@@ -669,7 +824,8 @@ class InsightIndex {
     return attachments.startsWith("./") ? ("/"+path).includes(attachments.slice(1)+"/") : path.startsWith(attachments+"/");
   }
 
-  date(value) {
+  date(value) { return InsightIndex.parseDate(value); }
+  static parseDate(value) {
     if (typeof value === "number" || value instanceof Date) {
       const d = new Date(value);
       const local = [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
@@ -707,8 +863,8 @@ class InsightIndex {
       fm[key.toLowerCase().replace(/[\s_-]+/g,"")] = Array.isArray(value) ? value[0] : value;
     const text = value => typeof value === "string" ? value.trim() : "";
     const type = text(fm.类型) || text(fm.type);
-    const archive = path.startsWith("04 归档/");
-    const project = (path.startsWith(PROJECTS+"/") && !/^(问题|question)$/i.test(type)) || /^(项目|project)$/i.test(type) ||
+    const archive = /^(?:00 归档|04 归档|04 Archive)\//.test(path);
+    const project = (path.startsWith(PROJECTS+"/") && !/^(问题|question)$/i.test(type)) || ITEM_TYPE.test(type) ||
       (archive && (/^04 归档\/(01 项目|项目|projects?)\//i.test(path) || "下一步" in fm || "next" in fm || "nextaction" in fm ||
         cache?.headings?.some(h => /^(怎样算完成|definition of done)$/i.test(h.heading))));
     if (kind === "project" && !project) return;
@@ -725,11 +881,12 @@ class InsightIndex {
     };
     const created = dateOf(["创建","创建日期","创建时间","created","createdat","createddate","日期","date"]) ||
       (journal && this.date(basename)) || this.date(file.stat.ctime);
-    const completed = dateOf(["完成日期","完成时间","完成","completed","completedat","completeddate","completiondate","finished","finishedat","done"]);
+    const completed = project ? dateOf(ITEM_FIELDS.completed) : dateOf(["完成日期","完成时间","完成","completed","completedat","completeddate","completiondate","finished","finishedat","done"]);
     const done = completed || fm.完成 === true || fm.completed === true || fm.done === true;
     return {file,path,title:basename,created,completed,folder,directory,
+      ...(project ? {...itemMetadata(fm,dateOf,created,text),labelIds:itemLabelIds(cache?.frontmatter || {})} : {}),
       status:this.status(text(fm.状态)||text(fm.status),done ? "已完成" : archive ? "已归档" : project ? "进行中" : ""),
-      type:/^(项目|project)$/i.test(type) ? t("项目","Project") :
+      type:ITEM_TYPE.test(type) ? t("事项","Item") :
         /^(问题|question)$/i.test(type) ? t("问题","Question") :
         /^(笔记|note)$/i.test(type) ? t("笔记","Note") : type || folder,
       next:text(fm.下一步)||text(fm.next)||text(fm.nextaction)};
@@ -820,7 +977,7 @@ function destinationFolder(form,app,kind,legacy) {
   if (!folders.has(preferred)) preferred = legacy;
   if (!folders.has(preferred) && kind !== "note") {
     // An explicitly typed page is a stronger hint than a folder number or name.
-    const expected = kind === "project" ? /^(项目|project)$/i : /^(问题|question)$/i;
+    const expected = kind === "project" ? ITEM_TYPE : /^(问题|question)$/i;
     let newest = -1;
     for (const file of vault.getMarkdownFiles()) {
       const parent = file.parent?.path;
@@ -1053,6 +1210,7 @@ class JournalSystem extends Component {
     this.app = plugin.app;
     this.name = plugin.manifest?.name || "JotElm";
     this.goals = [];
+    this.itemLabels = defaultItemLabels();
     this.opening = new Map();
     this.navs = new Map();
     this.managers = new Set();
@@ -1076,9 +1234,10 @@ class JournalSystem extends Component {
     command("home",() => t("打开 ","Open ")+this.reportTitle,() => this.report());
     for (const [key] of REPORT_SECTIONS)
       command("report-"+key,() => t("查看","View ")+reportMenuLabel(key).toLowerCase(),() => this.report(key));
+    command("quick-entry",() => t("记一笔","Add a quick note"),() => new QuickEntry(this,checkinToday()).open());
     command("checkin",() => t("今日打卡","Check in today"),() => this.openDay(checkinToday()));
     command("checkin-goals",() => t("管理打卡目标","Manage goals"),() => this.manage());
-    command("history",() => t("问题与项目","Questions and projects"),() => this.history());
+    command("history",() => t("问题与事项","Questions and items"),() => this.history());
     localizedRibbon(plugin,"chart-column",() => this.reportTitle,() => this.report().catch(report));
     const invalidate = file => {
       // Attachment links can also change the currently displayed project's materials.
@@ -1146,12 +1305,15 @@ class JournalSystem extends Component {
       const data = await this.plugin.loadData();
       if (data != null && (typeof data !== "object" || Array.isArray(data))) throw Error(t("无法识别插件数据","Unrecognized plugin data."));
       if (data?.checkins != null && data.checkins.version !== 1) throw Error(t("无法识别打卡数据版本","Unsupported check-in data version."));
-      const goals = data?.checkins == null ? [] : data.checkins.goals;
-      validateCheckins(goals);
+      const savedGoals = data?.checkins == null ? [] : data.checkins.goals;
+      validateCheckins(savedGoals);
+      // Sticker defaults are derived in memory. Label-only saves keep the original records.
+      const goals = savedGoals.map(goal=>({...goal}));
       assignMagnets(goals);
       // Derive existing collections in memory. Opening Review never writes the vault.
       for (const goal of goals) rememberFinishes(goal);
       this.data = data || {};
+      this.itemLabels=validLabelLibrary(data?.itemLabels) ? data.itemLabels : defaultItemLabels();
       this.goals = goals;
     } catch (err) {
       this.loadError = Error(t("打卡数据读取失败，已暂停写入以保留原文件。","Couldn’t read check-in data. Saving is paused to protect the original file. ") + err.message);
@@ -1160,11 +1322,32 @@ class JournalSystem extends Component {
     if (this.live) this.refresh();
   }
 
-  // Queue mutations and publish only after the vault-local save succeeds.
-  change(mutator) {
-    const task = this.pending.then(async () => {
+  // Both collections share data.json. Serialize their writes and publish only on success.
+  queueSave(action) {
+    const task = (this.pending || Promise.resolve()).then(async () => {
       if (this.loadError) throw this.loadError;
       if (!this.live) throw Error(t("请重新打开","Please reopen ")+this.name);
+      await action();
+    });
+    this.pending = task.catch(() => {});
+    return task;
+  }
+  saveLabels(previous,next) {
+    return this.queueSave(async()=>{
+      if (this.itemLabels!==previous) throw Error(t("标签已变化，请重新打开。","Labels changed. Reopen this dialog."));
+      if (!validLabelLibrary(next) || (this.data?.itemLabels!=null && !validLabelLibrary(this.data.itemLabels)))
+        throw Error(t("无法识别标签配置，已停止保存。","Unrecognized label settings. Saving is paused."));
+      const data={...this.data,itemLabels:next};
+      await this.plugin.saveData(data);
+      this.data=data;
+      this.itemLabels=next;
+      if (this.live) for (const leaf of this.app.workspace.getLeavesOfType(CHECKIN_REPORT)) {
+        if (!leaf.isDeferred && leaf.view?.section==="project") leaf.view.refresh();
+      }
+    });
+  }
+  change(mutator) {
+    return this.queueSave(async()=>{
       const goals = JSON.parse(JSON.stringify(this.goals));
       if (mutator(goals) === false) return;
       validateCheckins(goals);
@@ -1174,8 +1357,6 @@ class JournalSystem extends Component {
       this.goals = goals;
       if (this.live) this.refresh();
     });
-    this.pending = task.catch(() => {});
-    return task;
   }
 
   toggle(id,date) {
@@ -1501,7 +1682,8 @@ class JournalSystem extends Component {
     if (this.plugin.privacy.active()) add(t("立即锁定全部","Lock all now"),"lock",()=>this.plugin.privacy.lock());
     add(t("管理打卡目标","Manage goals"),"settings-2",() => this.manage());
     menu.addSeparator();
-    add(t("问题与项目","Questions and projects"),"layers",() => this.history());
+    add(t("问题与事项","Questions and items"),"layers",() => this.history());
+    add(t("记一笔","Add a quick note"),"notebook-pen",()=>new QuickEntry(this,checkinToday()).open());
     add(t("今日日记","Today’s daily note"),"calendar-days",async () => {
       const file = await this.plugin.dayFile(checkinToday());
       await this.app.workspace.getLeaf("tab").openFile(file);
@@ -1961,15 +2143,22 @@ const MAGNET_FINISHES = [
   {key:"plain",at:1,zh:"普通",en:"Classic"},
   {key:"gloss",at:7,zh:"亮面",en:"Gloss"},
   {key:"silver",at:30,zh:"银边",en:"Silver"},
-  {key:"gold",at:100,zh:"金边",en:"Gold"},
-  {key:"anniversary",at:365,zh:"限定纪念款",en:"Anniversary"}
+  {key:"gold",at:90,zh:"金边",en:"Gold"},
+  {key:"platinum",at:180,zh:"铂金",en:"Platinum"},
+  {key:"diamond",at:270,zh:"钻石",en:"Diamond"},
+  {key:"anniversary",at:365,zh:"纪念款",en:"Anniversary"}
 ];
 const finishLabel = finish => t(finish.zh,finish.en);
 const checkinCount = (goal,today=checkinToday()) => new Set(goal.checks.filter(date=>date<=today)).size;
 function unlockedAt(goal) {
+  // Older versions stored Gold as 100. Keep it even after check-ins were removed.
+  if (goal.unlocked===100) return 90;
   return MAGNET_FINISHES.some(f=>f.at===goal.unlocked) ? goal.unlocked : 0;
 }
 function rememberFinishes(goal) {
+  // Preserve pinned tiers when loading an earlier collection.
+  if (goal.finish==="rose") goal.finish="platinum";
+  if (goal.finish==="black") goal.finish="diamond";
   // Earn each finish once per goal. Undoing or moving a check-in can change the
   // live count but never takes a collected finish away.
   const count = Math.max(unlockedAt(goal),checkinCount(goal));
@@ -1994,7 +2183,7 @@ function magnetIcon(parent,key,finish="plain") {
     // Mask the finish to the artwork, including transparent user uploads.
     el.style.setProperty("--m-image",info.url);
     el.createSpan({cls:"sj-m-inlay"});
-    if (finish==="anniversary") el.createSpan({cls:"sj-m-spark"});
+    if (finish==="diamond" || finish==="anniversary") el.createSpan({cls:"sj-m-spark"});
   }
   if (info.edition) {
     el.dataset.edition = info.edition;
@@ -2193,7 +2382,6 @@ function magnetPicker(form,name,goals,goal) {
   };
 }
 
-const HABIT_COLORS = ["#6962d5","#df8745","#278f93","#c96188","#508bc9","#86a23d","#ac6cb0","#bd6c58"];
 const HABIT_DAYS = [..."一二三四五六日"];
 const habitPercent = s => s.planned ? Math.round(s.done * 100 / s.planned) + "%" : "—";
 const habitMonths = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
@@ -2202,9 +2390,6 @@ const habitMD = day => {
   return t(month+"月"+date+"日",habitMonths[month-1]+" "+date);
 };
 const habitShift = (day,n) => moment(day,dayFormat).add(n,"days").format(dayFormat);
-function habitColor(system,goal) {
-  return HABIT_COLORS[system.goals.indexOf(goal) % HABIT_COLORS.length];
-}
 function habitIcon(parent,name) {
   const icon = parent.createSpan({cls:"sj-icon"});
   setIcon(icon,name);
@@ -2251,28 +2436,6 @@ function habitKeyGrid(grid,items,stride,initial) {
     items[items.indexOf(active)+dir]?.focus();
   };
 }
-
-// Use one bucket definition for the trend and every habit lane, including
-// partial first and last weeks. Days without plans never count as misses.
-function habitBuckets(days) {
-  const unit = days.length <= 31 ? "天" : days.length <= 128 ? "周" : days.length <= 744 ? "月" : "年";
-  const buckets = [];
-  for (const day of days) {
-    const date = day.date;
-    const key = unit === "周" ? moment(date,dayFormat).startOf("isoWeek").format(dayFormat) :
-      date.slice(0,unit === "天" ? 10 : unit === "月" ? 7 : 4);
-    let row = buckets.at(-1);
-    if (!row || row.key !== key) {
-      row = {key,start:date,done:0,planned:0};
-      buckets.push(row);
-    }
-    row.end = date;
-    row.done += day.done;
-    row.planned += day.planned;
-  }
-  return {unit,buckets};
-}
-
 
 // Stable scatter within a date. Measure once per calendar width, then size each
 // week for its busiest day. There is no hidden overflow count or fixed row cap.
@@ -2368,29 +2531,47 @@ class MagnetFinishModal extends Modal {
     const at=unlockedAt(goal);
     const next=MAGNET_FINISHES.find(f=>f.at>at);
     const hero=root.createDiv({cls:"sj-h-showcase"});
-    goalMagnet(hero,goal);
-    const info=hero.createDiv();
+    const art=hero.createSpan({cls:"sj-h-sample"});
+    const info=hero.createDiv({cls:"sj-h-finish-info"});
     info.createEl("strong",{text:goal.name});
-    const remaining=next && next.at-count;
-    info.createDiv({text:t("累计 "+count+" 次",reportCount(count,"check-in"))+" · "+(next
-      ? t("再打卡 "+remaining+" 次解锁"+finishLabel(next),remaining+" more to unlock "+finishLabel(next))
-      : t("已集齐全部外观","All finishes unlocked"))});
+    const title=info.createDiv({cls:"sj-h-finish-title"});
+    const caption=info.createDiv({cls:"sj-h-finish-caption"});
+    const preview=f=>{
+      if (hero.dataset.finish===f.key) return;
+      hero.dataset.finish=f.key;
+      art.empty();
+      magnetIcon(art,goal.magnet,f.key);
+      const label=finishLabel(f);
+      const locked=f.at>at;
+      title.setText(label+" · "+(locked?t("未解锁","Locked"):f===current?t("使用中","In use"):t("预览","Preview")));
+      const target=locked ? f : next;
+      const remaining=target && target.at-count;
+      caption.setText(t("累计打卡 "+count+" 天","Checked in on "+reportDays(count))+" · "+(target
+        ? t("再打卡 "+remaining+" 天解锁"+finishLabel(target),remaining+" more to unlock "+finishLabel(target))
+        : t("已集齐全部外观","All finishes unlocked")));
+    };
+    preview(current);
     const choices=root.createDiv({cls:"sj-h-finishes"});
+    choices.onmouseleave=()=>preview(current);
     for (const f of MAGNET_FINISHES) {
       const locked=f.at>at;
       const selected=at>0 && f===current;
       const label=finishLabel(f);
-      const threshold=t(f.at+" 次",reportCount(f.at,"check-in"));
+      const threshold=reportDays(f.at);
       const btn=habitButton(choices,label+" · "+threshold+(locked?t(" · 未解锁"," · Locked"):""),null,
-        ()=>this.choose(f.key),"sj-h-finish",true);
+        ()=>locked ? preview(f) : this.choose(f.key),"sj-h-finish",true);
       btn.dataset.finish=f.key;
-      btn.disabled=locked;
+      // Locked styles remain focusable for a full-colour preview, without a write.
+      if (locked) btn.setAttr("aria-disabled","true");
+      btn.onmouseenter=()=>preview(f);
+      btn.onfocus=()=>{ if (btn.matches(":focus-visible")) preview(f); };
+      btn.onblur=()=>preview(current);
       btn.setAttr("aria-pressed",String(selected));
       magnetIcon(btn,goal.magnet,f.key);
       btn.createSpan({text:label});
       const sub=btn.createSpan({cls:"sj-h-threshold"});
       if (locked || selected) habitIcon(sub,locked?"lock":"check");
-      sub.createSpan({text:t(f.at+" 次",String(f.at))});
+      sub.createSpan({text:threshold});
     }
     const auto=habitButton(root,t("自动使用最新解锁的外观","Use the latest unlocked finish"),goal.finish?"circle":"circle-check",
       ()=>this.choose("auto"),"sj-h-auto");
@@ -2848,12 +3029,13 @@ function insightTrend(start,end,created) {
 
 function insightHelp(app,kind) {
   const popup = new Modal(app);
-  popup.setTitle(kind==="project" ? t("项目工作台","Project workspace") : kind==="note" ? t("笔记统计说明","About note reports") : t("打卡统计说明","About check-ins"));
+  popup.setTitle(reportMenuLabel(kind));
   const lines = kind==="project" ? [
-    [t("添加项目","Add a project"),t("点右上角的加号新建项目，或给已有笔记添加属性「类型: 项目」。原「01 项目」目录中的项目也会显示。","Use + to create a project or set type: project on an existing note in any folder.")],
-    [t("继续项目","Resume a project"),t("从工作台打开笔记，再回来时可以继续阅读上次的位置。没有记录时会打开项目最近一条进展。","Resume the last note you opened here at its saved line. If there is no saved position, jump to the latest project update.")],
-    [t("时间线","Timeline"),t("「记进展」会往项目页的「进展与决定」小节追加带日期的记录。点任意一条可回到原文。","Log progress to append a dated entry under Progress and decisions. Click any entry to jump to its source.")],
-    [t("相关资料","Related material"),t("在其他笔记中插入 [[项目名]]，或从项目页链接资料。这里会列出双向关联的笔记、问题、未完成的待办和附件。","Link to your project with [[Project name]] or add links to its page. Notes, questions, open tasks and attachments appear here.")]
+    [t("添加事项","Add an item"),t("用右上角的加号新建，或给笔记添加「类型: 事项」。原有项目自动显示在长期主线里。","Use + or set type: item. Existing projects appear in Long-term.")],
+    [t("切换分组","Change groups"),t("点标题旁的编辑按钮，可以在长期主线和短期目标之间切换。原有笔记和进展会保留。","Edit the item to switch between Long-term and Short-term. Its notes and updates stay in place.")],
+    [t("事项标签","Item labels"),t("新建或编辑事项时可以选择多个标签，也可以留空。点击顶部标签图标管理名称、颜色、图标和顺序。事项标签单独保存在笔记属性中，改名或删除标签只更新 JotElm 里的显示。","Select any number of labels when creating or editing an item. Manage names, colors, icons and order with the labels button. Notes store label keys separately from tags. Renaming and deleting labels only changes their display in JotElm.")],
+    [t("时间线","Timeline"),t("记录会追加到「进展与决定」，也可以补记过去的进展。点击记录可回到原文。","Updates are appended to Progress and decisions. You can backdate an update or click an entry to open the original note.")],
+    [t("相关资料","Related material"),t("在其他笔记中插入 [[事项名]]，或从事项页链接资料。这里会列出双向关联的笔记、问题、未完成的待办和附件。","Link a note with [[Item name]] to collect references, open tasks and attachments.")]
   ] : kind==="note" ? [
     [t("笔记范围","Which notes count?"),t("统计库里的 Markdown 笔记，跳过「附件」和设置中指定的附件目录。每篇笔记只计一次。","Counts each Markdown note once, excluding attachment folders.")],
     [t("字数分布","Word distribution"),t("默认按左侧一级文件夹汇总，包含子文件夹。切换到「所在文件夹」可分开查看各级目录。直接放在库里的笔记归入「根目录」。","Top-level folders include their subfolders. Choose Parent folder to count each folder separately. Notes outside any folder appear under Vault root.")],
@@ -3190,55 +3372,441 @@ class InsightPanel {
   }
 }
 
-// Nothing is created while browsing. A first project can be started explicitly
-// from an empty report, using the existing vault template when available.
-class InsightProjectForm extends Modal {
+// A planned deadline and an actual finish date are deliberately independent.
+function setItemStatus(fm,status,completedDate=checkinToday()) {
+  const key=itemField(fm,"status");
+  const done=status==="已完成";
+  if (done && !validCheckinDate(completedDate)) throw Error(t("请选择有效的结束日期。","Choose a valid end date."));
+  fm[key]=key==="状态" ? (status==="暂停" ? "已搁置" : status) : reportStatuses.get(status).toLowerCase();
+  // Some older notes use a boolean flag alongside (or instead of) a date.
+  const flags=/^(完成|completed|done)$/i;
+  for (const k of Object.keys(fm)) if (flags.test(k) && typeof fm[k]==="boolean") fm[k]=done;
+  const dates=itemDateKeys(fm);
+  if (!done) {
+    for (const k of dates) fm[k]=null;
+  } else {
+    const dateKey=itemField(fm,"completed");
+    if (!dates.length && fm[dateKey]!=null && fm[dateKey]!=="")
+      throw Error(t("请在原文中检查完成日期。","Check the completion date in the original note."));
+    fm[dateKey]=completedDate;
+  }
+}
+
+async function newItemSource(app,values) {
+  const long=values.group==="long";
+  const today=checkinToday();
+  let body=t("## 进展与决定\n","## Progress and decisions\n");
+  let fm={}, yaml;
+  if (long) {
+    const paths=["模板/项目模板.md","Templates/Project template.md"];
+    if (uiEnglish) paths.reverse();
+    const template=paths.map(path=>app.vault.getAbstractFileByPath(path)).find(file=>file instanceof TFile);
+    if (template) {
+      checkAccess(app,template.path);
+      body=(await app.vault.cachedRead(template)).replaceAll("{{date}}",today);
+      checkAccess(app,template.path);
+      const header=body.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m);
+      if (header?.index===0) {
+        yaml=require("obsidian");
+        fm=yaml.parseYaml(header[1]) || {};
+        if (typeof fm!=="object" || Array.isArray(fm)) throw Error(t("请检查项目模板的属性。","Check the project template properties."));
+        body=body.slice(header[0].length);
+      }
+    } else body=t("## 怎样算完成\n\n","## Definition of done\n\n")+body;
+  }
+  const type=["类型","type"].find(k=>Object.hasOwn(fm,k)) || t("类型","type");
+  fm[type]=type==="类型" ? "事项" : "item";
+  if (!Object.keys(fm).some(k=>/^(创建|创建日期|创建时间|日期|date|created(?:[-_ ]?(?:at|date))?)$/i.test(k))) fm[t("创建","created")]=today;
+  setItemStatus(fm,values.completed ? "已完成" : "进行中",values.completed);
+  if (long) {
+    fm[itemField(fm,"completed")] ??= null;
+    fm[nextField(fm)] ??= null;
+  }
+  for (const field of ["group","start","due","cover"]) {
+    const key=itemField(fm,field);
+    const value=values[field];
+    if (value || field==="due" && Object.hasOwn(fm,key)) fm[key]=value ? itemPropertyValue(field,value) : null;
+  }
+  if (values.labels.length) writeItemLabels(fm,values.labels);
+  const properties=yaml ? yaml.stringifyYaml(fm).trimEnd() :
+    Object.entries(fm).map(([k,v])=>k+": "+(Array.isArray(v) || k===itemField(fm,"cover") ? JSON.stringify(v) : v ?? "")).join("\n");
+  return "---\n"+properties+"\n---\n"+(body.startsWith("\n") || body.startsWith("\r\n") ? "" : "\n")+body;
+}
+
+function itemPropertyValue(field,value) {
+  if (field==="group") return t(itemGroupLabel(value),value);
+  return value;
+}
+
+function writeItemLabels(fm,ids) {
+  // These are stable keys, independent of the displayed name. Keep native tags intact.
+  let key=itemField(fm,"labels");
+  if (!Object.hasOwn(fm,key) && key==="itemlabels") key="itemLabels";
+  const old=fm[key];
+  if (old!=null && typeof old!=="string" && !(Array.isArray(old) && old.every(v=>typeof v==="string")))
+    throw Error(t("请检查原文中的事项标签。","Check the item labels in the original note."));
+  fm[key]=ids;
+}
+
+function labelStyle(el,label) {
+  el.style.setProperty("--sj-label-color",label.color);
+  el.dataset.labelId=label.id;
+  return el;
+}
+
+function labelChip(parent,label,onClick) {
+  const name=labelName(label);
+  const chip=onClick ? button(parent,name,onClick,{cls:"sj-label-chip",icon:label.icon})
+    : parent.createSpan({cls:"sj-label-chip",attr:{title:name}});
+  if (!onClick) {
+    habitIcon(chip,label.icon);
+    chip.createSpan({text:name});
+  }
+  return labelStyle(chip,label);
+}
+
+class ItemLabelField {
+  constructor(parent,system,ids) {
+    this.system=system;
+    this.initial=labelsFor(system.itemLabels,ids).map(l=>l.id);
+    this.selected=new Set(this.initial);
+    const field=parent.createDiv({cls:"sj-label-field"});
+    const head=field.createDiv({cls:"sj-label-head"});
+    head.createSpan({text:t("标签（可多选）","Labels (optional)")});
+    const open=add=>new ItemLabelsModal(system,id=>{
+      if (id) this.selected.add(id);
+      this.draw();
+    },add).open();
+    button(head,t("管理标签","Manage labels"),()=>open(false),{cls:"sj-label-link",icon:"settings-2"});
+    this.box=field.createDiv({cls:"sj-label-options",attr:{role:"group","aria-label":t("事项标签","Item labels")}});
+    this.add=()=>open(true);
+    this.draw();
+  }
+  draw() {
+    this.box.empty();
+    const library=this.system.itemLabels;
+    const known=library.labels.filter(l=>!l.legacy || this.initial.includes(l.id));
+    const imported=labelsFor(library,this.initial).filter(l=>!known.some(k=>k.id===l.id));
+    for (const l of [...known,...imported]) {
+      const chip=labelChip(this.box,l,()=>{
+        if (!this.selected.delete(l.id)) this.selected.add(l.id);
+        chip.setAttr("aria-pressed",String(this.selected.has(l.id)));
+      });
+      chip.setAttr("aria-pressed",String(this.selected.has(l.id)));
+    }
+    button(this.box,t("新建标签","New label"),this.add,{cls:"sj-label-add",icon:"plus"});
+  }
+  value() {
+    return [...this.selected].filter(id=>!this.system.itemLabels.removed.includes(id));
+  }
+  changed() {
+    return this.selected.size!==this.initial.length || this.initial.some(id=>!this.selected.has(id));
+  }
+}
+
+class ItemLabelsModal extends Modal {
+  constructor(system,changed,create=false) {
+    super(system.app);
+    this.system=system;
+    this.changed=changed;
+    this.create=create;
+  }
   onOpen() {
-    this.setTitle(t("新建项目","New project"));
-    const form=this.contentEl.createEl("form",{cls:"sj-goal-form"});
-    const name=form.createEl("label",{text:t("项目名称","Project name")}).createEl("input",{attr:{type:"text",required:true,placeholder:t("项目名称","Project name")}});
-    const folder=destinationFolder(form,this.app,"project",PROJECTS);
-    form.createDiv({cls:"sj-goal-note",text:t("新项目的默认状态为进行中。","New projects start with the status In progress.")});
+    privacyByApp.get(this.app)?.popups?.add(this);
+    this.modalEl.addClass("sj-label-modal");
+    this.create ? this.edit() : this.list();
+  }
+  onClose() {
+    privacyByApp.get(this.app)?.popups?.delete(this);
+    this.contentEl.empty();
+  }
+  async save(previous,labels,removed=previous.removed,added) {
+    if (this.busy) return;
+    this.busy=true;
+    try {
+      await this.system.saveLabels(previous,{...previous,labels,removed});
+      if (!this.contentEl.isConnected) return;
+      this.changed?.(added);
+      if (this.create) this.close();
+      else this.list();
+    } finally { this.busy=false; }
+  }
+  visibleLabels(lib) {
+    const used=new Set();
+    for (const leaf of this.app.workspace.getLeavesOfType(CHECKIN_REPORT)) {
+      for (const row of leaf.view?.panels?.get("project")?.rows || []) {
+        if (!hiddenPath(this.app,row.path)) for (const id of row.labelIds) used.add(id);
+      }
+    }
+    return lib.labels.filter(l=>!l.legacy || used.has(l.id));
+  }
+  list() {
+    const lib=this.system.itemLabels;
+    const root=this.contentEl;
+    const top=root.querySelector(".sj-label-list")?.scrollTop || 0;
+    root.empty();
+    this.setTitle(t("管理标签","Manage labels"));
+    const head=root.createDiv({cls:"sj-label-head"});
+    head.createSpan({text:t("拖动或用箭头调整顺序","Drag or use the arrows to reorder")});
+    button(head,t("新建标签","New label"),()=>this.edit(),{cls:"sj-label-link",icon:"plus"});
+    const list=root.createDiv({cls:"sj-label-list"});
+    const visible=this.visibleLabels(lib);
+    const move=(from,to)=>{
+      if (from===to || !visible.includes(from) || !visible.includes(to)) return;
+      const labels=lib.labels.slice();
+      const target=labels.indexOf(to);
+      labels.splice(labels.indexOf(from),1);
+      labels.splice(target,0,from);
+      return this.save(lib,labels);
+    };
+    if (!visible.length) list.createDiv({cls:"sj-label-empty",text:t("还没有标签","No labels yet")});
+    let dragging;
+    visible.forEach((l,i)=>{
+      const row=list.createDiv({cls:"sj-label-row"});
+      row.draggable=true;
+      habitIcon(row,"grip-vertical");
+      const cell=row.createDiv({cls:"sj-label-name"});
+      labelChip(cell,l,()=>this.edit(l));
+      if (l.legacy) cell.createSpan({cls:"sj-label-legacy",text:t("旧分类","Legacy")});
+      const action=(name,icon,fn)=>button(row,name+" · "+labelName(l),fn,{cls:"sj-label-action",icon,iconOnly:true});
+      action(t("上移","Move up"),"chevron-up",()=>move(l,visible[i-1])).disabled=i===0;
+      action(t("下移","Move down"),"chevron-down",()=>move(l,visible[i+1])).disabled=i===visible.length-1;
+      action(t("编辑","Edit"),"pencil",()=>this.edit(l));
+      action(t("删除","Delete"),"trash-2",()=>this.confirmDelete(lib,l)).addClass("sj-label-trash");
+      row.ondragstart=e=>{
+        dragging=l;
+        e.dataTransfer.effectAllowed="move";
+        e.dataTransfer.setData("application/x-jotelm-label",l.id);
+      };
+      row.ondragover=e=>{
+        if (!dragging || dragging===l) return;
+        e.preventDefault();
+        row.dataset.over=visible.indexOf(dragging)<i ? "after" : "before";
+      };
+      row.ondragleave=()=>delete row.dataset.over;
+      row.ondragend=()=>{dragging=null; for (const r of list.children) delete r.dataset.over;};
+      row.ondrop=e=>{
+        e.preventDefault();
+        delete row.dataset.over;
+        if (dragging) Promise.resolve(move(dragging,l)).catch(report);
+      };
+    });
+    list.scrollTop=top;
+    const foot=root.createDiv({cls:"modal-button-container"});
+    button(foot,t("完成","Done"),()=>this.close(),{cls:"mod-cta"});
+  }
+  confirmDelete(lib,l) {
+    this.setTitle(t("删除标签","Delete label"));
+    this.contentEl.empty();
+    labelChip(this.contentEl,l);
+    this.contentEl.createEl("p",{text:t("此标签将从所有事项中移除。事项和原始笔记会保留。","This removes the label from all items. Your items and original notes will be kept.")});
+    const foot=this.contentEl.createDiv({cls:"modal-button-container"});
+    button(foot,t("取消","Cancel"),()=>this.list());
+    button(foot,t("确认删除","Delete label"),()=>this.save(lib,lib.labels.filter(v=>v!==l),[...lib.removed,l.id]),{cls:"mod-warning"});
+  }
+  edit(current) {
+    const lib=this.system.itemLabels;
+    const original=current ? labelName(current) : "";
+    this.setTitle(current ? t("编辑标签","Edit label") : t("新建标签","New label"));
+    const root=this.contentEl;
+    root.empty();
+    const form=root.createEl("form",{cls:"sj-label-editor"});
+    const nameLabel=form.createEl("label",{text:t("标签名称","Label name")});
+    const name=nameLabel.createEl("input",{attr:{type:"text",required:"",maxlength:"40",placeholder:t("例如，开源","e.g. Open source")}});
+    name.value=original;
+    const preview=form.createDiv({cls:"sj-label-preview"});
+    let color=current?.color || LABEL_COLORS[0], icon=current?.icon || "tag";
+    form.createDiv({text:t("颜色","Color")});
+    const colors=form.createDiv({cls:"sj-label-colors"});
+    for (const c of LABEL_COLORS) {
+      const b=button(colors,c,()=>{ color=custom.value=c; draw(); },{cls:"sj-label-swatch",iconOnly:true,icon:"check"});
+      b.style.setProperty("--sj-label-color",c);
+      b.dataset.color=c;
+    }
+    const picker=colors.createEl("label",{cls:"sj-label-custom",attr:{title:t("自定义颜色","Custom color")}});
+    habitIcon(picker,"pipette");
+    const custom=picker.createEl("input",{attr:{type:"color","aria-label":t("自定义颜色","Custom color")}});
+    custom.value=color;
+    custom.oninput=()=>{color=custom.value;draw();};
+    form.createDiv({text:t("图标","Icon")});
+    const icons=form.createDiv({cls:"sj-label-icons"});
+    for (const id of LABEL_ICONS) {
+      const b=button(icons,id,()=>{icon=id;draw();},{cls:"sj-label-action",icon:id,iconOnly:true});
+      b.dataset.icon=id;
+    }
+    const draw=()=>{
+      preview.empty();
+      labelChip(preview,{name:name.value.trim()||t("标签预览","Preview"),icon,color});
+      for (const b of icons.children) b.setAttr("aria-pressed",String(b.dataset.icon===icon));
+      for (const b of colors.querySelectorAll("button")) b.setAttr("aria-pressed",String(b.dataset.color===color));
+      picker.style.setProperty("--sj-picked",LABEL_COLORS.includes(color) ? "transparent" : color);
+    };
+    const error=form.createDiv({cls:"sj-label-error",attr:{role:"alert"}});
+    name.oninput=()=>{error.empty();draw();};
+    draw();
+    const foot=form.createDiv({cls:"modal-button-container"});
+    button(foot,t("取消","Cancel"),()=>this.create ? this.close() : this.list());
+    const submit=foot.createEl("button",{text:current?t("保存","Save"):t("创建标签","Create label"),cls:"mod-cta",attr:{type:"submit"}});
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const value=name.value.trim();
+      if (!value) { error.setText(t("请输入标签名称。","Enter a label name.")); name.focus(); return; }
+      const duplicate=this.visibleLabels(lib).find(l=>{
+        if (l===current) return false;
+        const names=l.name ? [l.name] : (LABEL_DEFAULTS[l.id] || CATEGORY_LABELS[l.id]).slice(0,2);
+        return names.some(n=>labelKey(n)===labelKey(value));
+      });
+      if (duplicate) {
+        error.setText(duplicate.legacy ? t("已有同名旧分类，可在管理标签中编辑并保存后使用。","This category exists. Edit and save it in Manage labels to use it.") : t("已有同名标签。","This label already exists."));
+        name.focus(); return;
+      }
+      let id=current?.id || value;
+      // Reusing a deleted name must not relabel older notes automatically.
+      if (!current && (lib.removed.includes(id) || lib.labels.some(l=>l.id===id))) id+="-"+stamp().slice(-8);
+      const next={id,icon,color};
+      if (!current || current.name || original!==value) next.name=value;
+      const labels=current ? lib.labels.map(l=>l===current ? next : l) : [...lib.labels,next];
+      submit.disabled=true;
+      try { await this.save(lib,labels,lib.removed,current ? null : id); }
+      catch (err) { error.setText(err.message); }
+      finally { submit.disabled=false; }
+    };
+    name.focus();
+    name.select();
+  }
+}
+
+class ItemCoverPicker extends FuzzySuggestModal {
+  constructor(app,input) {
+    super(app);
+    this.input=input;
+    this.setPlaceholder(t("搜索库内图片","Find a vault image"));
+  }
+  getItems() {
+    return this.app.vault.getFiles().filter(file=>/\.(png|gif|jpe?g|webp|avif|bmp)$/i.test(file.path) && !hiddenPath(this.app,file.path) && !jefInternal(file.path));
+  }
+  getItemText(file) { return file.path; }
+  onChooseItem(file) {
+    if (backFile(this.app,file.path)===file) this.input.value=file.path;
+  }
+}
+
+class InsightProjectForm extends Modal {
+  constructor(system,row=null,afterSave=null,initialGroup="long") {
+    super(system.app);
+    this.system=system;
+    this.initialGroup=ITEM_GROUPS.includes(initialGroup) ? initialGroup : "long";
+    this.row=row;
+    this.afterSave=afterSave;
+  }
+  onOpen() {
+    const {row,app}=this;
+    const today=checkinToday();
+    const openedAt=row?.file.stat?.mtime;
+    privacyByApp.get(app)?.popups?.add(this);
+    this.setTitle(row ? t("编辑事项 · ","Edit item · ")+row.title : t("新建事项","New item"));
+    this.modalEl.addClass("sj-goal-modal");
+    const form=this.contentEl.createEl("form",{cls:"sj-goal-form sj-item-form"});
+    const label=(host,text)=>host.createEl("label",{text});
+    const groups=form.createDiv({cls:"sj-repeat-tabs",attr:{role:"group","aria-label":t("分组","Group")}});
+    const groupKeys=row?.group==="life" ? STORED_ITEM_GROUPS : ITEM_GROUPS;
+    const groupButtons=groupKeys.map(key=>button(groups,itemGroupLabel(key),()=>choose(key)));
+    const name=row ? null : label(form,t("事项名称","Name")).createEl("input",{attr:{type:"text",required:"true"}});
+    let group=row?.group || this.initialGroup;
+    const labelField=new ItemLabelField(form,this.system,row?.labelIds || []);
+    const dates=form.createDiv({cls:"sj-item-dates"});
+    const date=(text,value)=>{
+      const el=label(dates,text).createEl("input",{attr:{type:"date",min:"1900-01-01"}});
+      el.value=value || "";
+      return el;
+    };
+    const start=date(t("开始日期","Start date"),row?.start || today);
+    start.required=true;
+    const due=date(t("截止日期（选填）","Due date (optional)"),row?.due);
+    const end=date(t("结束日期（选填）","End date (optional)"),row?.completed);
+    end.max=today;
+    const single=row?.group==="life" ? form.createDiv({cls:"sj-item-single sj-goal-picks"}) : null;
+    if (single) {
+      button(single,t("仅当天","One day"),()=>{end.value=start.value;});
+      single.createSpan({text:t("填写结束日期即完成，留空可继续记录。","Set an end date to finish, or leave it open.")});
+    }
+    const coverBox=form.createDiv({cls:"sj-item-cover"});
+    const cover=label(coverBox,t("封面（选填）","Cover (optional)")).createEl("input",{attr:{type:"text",placeholder:t("库内图片路径","Vault image path")}});
+    cover.value=row?.cover || "";
+    button(coverBox,t("选图","Browse"),()=>{this.picker=new ItemCoverPicker(app,cover); this.picker.open();},{icon:"image"});
+    const folder=row ? null : destinationFolder(form,app,"project",PROJECTS);
+    const choose=key=>{
+      group=key;
+      groupButtons.forEach((b,i)=>b.setAttr("aria-pressed",String(groupKeys[i]===group)));
+      const life=group==="life";
+      if (name) name.placeholder=group==="short" ? t("例如，期末备考","e.g. Prepare for finals") : t("例如，开发 JotElm","e.g. Build JotElm");
+      due.disabled=due.parentElement.hidden=life;
+      end.disabled=end.parentElement.hidden=!life && row?.status!=="已完成" && !row?.completed;
+      if (single) single.hidden=!life;
+      coverBox.hidden=!life && !row?.cover;
+      start.max=life ? today : "";
+    };
+    choose(group);
+    start.oninput=()=>{
+      if (end.value && end.value===end.min && group==="life") end.value=start.value;
+      due.min=end.min=start.value;
+    };
+    start.oninput();
     const foot=form.createDiv({cls:"modal-button-container"});
     button(foot,t("取消","Cancel"),()=>this.close());
-    const save=foot.createEl("button",{text:t("创建并打开","Create and open"),cls:"mod-cta",attr:{type:"submit"}});
+    const save=foot.createEl("button",{text:row ? t("保存修改","Save changes") : t("创建并打开","Create and open"),cls:"mod-cta",attr:{type:"submit"}});
     form.onsubmit=async event=>{
       event.preventDefault();
       if (save.disabled) return;
       save.disabled=true;
       try {
-        const title=name.value.trim().replace(/\.md$/i,"").trim();
-        if (!title || /[\x00-\x1f<>:"/\\|?*#\[\]^]|^[.]|[.]$/.test(title)) throw Error(t("请输入有效的项目名。","Enter a valid project name."));
-        const {vault,workspace}=this.app;
-        const path=folder.prefix()+title+".md";
-        if (vault.getAbstractFileByPath(path)) throw Error(t("已有同名项目。","A project with this name already exists."));
-        const templates=["模板/项目模板.md","Templates/Project template.md"];
-        if (uiEnglish) templates.reverse();
-        const template=templates.map(path=>vault.getAbstractFileByPath(path)).find(Boolean);
-        if (template) checkAccess(this.app,template.path);
-        let body=template ? await vault.cachedRead(template) : t("## 怎样算完成\n\n## 进展与决定\n","## Definition of done\n\n## Progress and decisions\n");
-        body=body.replaceAll("{{date}}",checkinToday());
-        const yaml=body.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-        // Respect either language in existing templates, including English field aliases.
-        const fields=[
-          ["类型","type","项目","project"],
-          ["创建","created",checkinToday(),checkinToday(),"创建日期|创建时间|日期|date|created[-_ ]?(?:at|date)"],
-          ["状态","status","进行中","in progress"],
-          ["完成日期","completed","","","完成时间|完成|completed[-_ ]?(?:at|date)|completion[-_ ]?date|finished(?:[-_ ]?at)?|done"],
-          ["下一步","next","","","next[-_ ]?action"]
-        ];
-        const extra=fields.filter(([zh,en,,,aliases])=>!yaml ||
-          !new RegExp("^(?:"+zh+"|"+en+(aliases ? "|"+aliases : "")+")\\s*:","im").test(yaml[1]))
-          .map(([zh,en,zhValue,enValue])=>t(zh,en)+": "+t(zhValue,enValue));
-        if (extra.length) body="---\n"+extra.join("\n")+"\n"+(yaml ? body.slice(body.indexOf("\n")+1) : "---\n\n"+body);
-        if (folder.prefix()+title+".md"!==path) throw Error(t("保存位置已变化，请重新选择文件夹。","The destination changed. Choose the folder again."));
-        const file=await vault.create(path,body);
-        folder.remember(file);
+        const values={group,labels:labelField.value(),start:start.value,due:due.disabled ? "" : due.value,
+          completed:end.disabled ? "" : end.value,cover:coverBox.hidden ? "" : cover.value.trim()};
+        const {completed}=values;
+        if (!validCheckinDate(values.start) || group==="life" && values.start>today ||
+            [values.due,completed].some(day=>day && (!validCheckinDate(day) || day<values.start)) || completed>today)
+          throw Error(t("请检查起止日期，结束日期不能晚于今天。","Check the dates. The end date cannot be in the future."));
+        let file;
+        if (row) {
+          file=row.file;
+          checkAccess(app,row.path);
+          if (app.vault.getAbstractFileByPath(row.path)!==file || file.stat?.mtime!==openedAt)
+            throw Error(t("事项已变动，请重新打开。","The item changed. Reopen it."));
+          await app.fileManager.processFrontMatter(file,fm=>{
+            checkAccess(app,file.path);
+            if (file.path!==row.path || file.stat?.mtime!==openedAt) throw Error(t("事项已变动，请重新打开。","The item changed. Reopen it."));
+            if (labelField.changed()) writeItemLabels(fm,values.labels);
+            for (const field of ["group","start","due","cover"]) {
+              if (field==="due" && group==="life" || values[field]===(row[field] || "")) continue;
+              const key=itemField(fm,field);
+              if (fm[key]!=null && typeof fm[key]==="object") throw Error(t("请在原文中检查属性「"+key+"」。","Check “"+key+"” in the original note."));
+              fm[key]=itemPropertyValue(field,values[field]) || null;
+            }
+            if (!end.disabled && completed!==(row.completed || "")) setItemStatus(fm,completed ? "已完成" : "进行中",completed);
+          });
+        } else {
+          const title=name.value.trim().replace(/\.md$/i,"").trim();
+          if (!title || /[\x00-\x1f<>:"/\\|?*#\[\]^]|^[.]|[.]$/.test(title)) throw Error(t("请输入有效的事项名称。","Enter a valid item name."));
+          const path=folder.prefix()+title+".md";
+          checkAccess(app,path);
+          if (app.vault.getAbstractFileByPath(path)) throw Error(t("已有同名笔记。","A note with this name already exists."));
+          const source=await newItemSource(app,values);
+          if (folder.prefix()+title+".md"!==path) throw Error(t("保存位置已变化，请重新选择文件夹。","The destination changed. Choose the folder again."));
+          checkAccess(app,path);
+          file=await app.vault.create(path,source);
+          folder.remember(file);
+        }
         this.close();
-        await workspace.getLeaf("tab").openFile(file);
+        await this.afterSave?.(file);
+        if (!row) await app.workspace.getLeaf("tab").openFile(file);
       } catch(e) { report(e); save.disabled=false; }
     };
-    name.focus();
+    (name || groupButtons[groupKeys.indexOf(group)]).focus();
+  }
+  onClose() {
+    privacyByApp.get(this.app)?.popups?.delete(this);
+    this.picker?.close();
+    this.contentEl.empty();
   }
 }
 
@@ -3260,6 +3828,7 @@ class ProjectPanel {
     this.positions = this.system.positions;
     this.query = "";
     this.filter = "";
+    this.labelFilter = "";
     this.sequence = 0;
   }
   async mount(root,rows,today) {
@@ -3267,33 +3836,48 @@ class ProjectPanel {
     this.today = today;
     this.data = null;
     root.addClass("sj-p-workspace");
+    this.rows=rows;
     if (!rows.length) {
       const invite = root.createDiv({cls:"sj-h-invite"});
       habitIcon(invite,"folder-kanban");
       const message = invite.createDiv();
-      message.createEl("strong",{text:t("还没有项目","No projects yet")});
-      message.createDiv({text:t("给任意笔记添加「类型: 项目」属性，或在这里新建项目。","Add type: project to any note or create a project here.")});
-      habitButton(invite,t("新建项目","New project"),"plus",()=>new InsightProjectForm(this.app).open(),"sj-h-primary");
+      message.createEl("strong",{text:t("还没有事项","No items yet")});
+      message.createDiv({text:t("新建长期主线或短期目标，也可以给笔记添加「类型: 事项」。","Create a long-term or short-term item, or set type: item on a note.")});
+      habitButton(invite,t("新建事项","New item"),"plus",()=>new InsightProjectForm(this.system,null,file=>selectNewItem(this.app,file)).open(),"sj-h-primary");
       return;
     }
     const rank = status => ({"进行中":0,"等待中":1,"待开始":2,"暂停":3,"已完成":5,"已取消":6,"已归档":7})[status] ?? 4;
+    for (const row of rows) row.labels=labelsFor(this.system.itemLabels,row.labelIds);
     this.rows = rows.sort((a,b)=>rank(a.status)-rank(b.status) || b.file.stat.mtime-a.file.stat.mtime || a.path.localeCompare(b.path));
     const rail = root.createDiv({cls:"sj-p-rail"});
     const controls = rail.createDiv({cls:"sj-p-controls"});
     const searchBox = controls.createDiv({cls:"sj-p-search"});
     habitIcon(searchBox,"search");
-    const hint = t("搜索项目","Find a project");
+    const hint = t("搜索事项或标签","Find an item or label");
     this.search = searchBox.createEl("input",{attr:{type:"search",placeholder:hint,"aria-label":hint}});
     this.search.value = this.query;
+    const filters=controls.createDiv({cls:"sj-p-filters"});
     const statuses = [...new Set(rows.map(row => row.status))];
     if (!statuses.includes(this.filter)) this.filter="";
     if (statuses.length>1) {
-      const filter = controls.createEl("select",{cls:"sj-p-filter",attr:{"aria-label":t("按项目状态筛选","Filter projects by status")}});
+      const filter = filters.createEl("select",{cls:"sj-p-filter",attr:{"aria-label":t("按事项状态筛选","Filter items by status")}});
       filter.createEl("option",{text:t("全部状态","All statuses"),attr:{value:""}});
       for (const status of statuses) filter.createEl("option",{text:reportStatusLabel(status),attr:{value:status}});
       filter.value = this.filter;
       filter.onchange = () => { this.filter=filter.value; this.list().catch(report); };
     }
+    const used=labelsFor(this.system.itemLabels,[...new Set(rows.flatMap(r=>r.labelIds))]);
+    if (!used.some(l=>"id:"+l.id===this.labelFilter) && !(this.labelFilter==="none" && rows.some(r=>!r.labels.length))) this.labelFilter="";
+    this.labelSelect=null;
+    if (used.length) {
+      const select=this.labelSelect=filters.createEl("select",{cls:"sj-p-filter sj-label-filter",attr:{"aria-label":t("按标签筛选","Filter by label")}});
+      select.createEl("option",{text:t("全部标签","All labels"),attr:{value:""}});
+      for (const l of used) select.createEl("option",{text:labelName(l),attr:{value:"id:"+l.id}});
+      if (rows.some(r=>!r.labels.length)) select.createEl("option",{text:t("无标签","No labels"),attr:{value:"none"}});
+      select.value=this.labelFilter;
+      select.onchange=()=>{this.labelFilter=select.value; this.list().catch(report);};
+    } else this.labelFilter="";
+    if (!filters.childElementCount) filters.remove();
     this.listEl = rail.createDiv({cls:"sj-p-list"});
     this.detail = root.createDiv({cls:"sj-p-detail"});
     this.search.oninput = () => { this.query=this.search.value; this.list().catch(report); };
@@ -3302,33 +3886,75 @@ class ProjectPanel {
   async list() {
     const q = this.query.trim().toLowerCase();
     const rows = this.rows.filter(r => (!this.filter || this.filter===r.status) &&
-      (!q || [r.path,r.next].some(value=>value.toLowerCase().includes(q))));
+      (!this.labelFilter || (this.labelFilter==="none" ? !r.labels.length : r.labels.some(l=>"id:"+l.id===this.labelFilter))) &&
+      (!q || [r.path,r.next,itemGroupLabel(r.group),...r.labels.map(labelName)].some(value=>value.toLowerCase().includes(q))));
     const list = this.listEl;
     list.empty();
     if (!rows.length) {
       this.sequence++;
       this.detail.empty();
-      this.detail.createDiv({cls:"sj-h-empty",text:t("没有符合条件的项目。","No matching projects.")});
+      this.detail.createDiv({cls:"sj-h-empty",text:t("没有符合条件的事项。","No matching items.")});
       return;
     }
-    const selected = rows.find(r=>r.file===this.file) || rows.find(r=>r.path===this.positions.last) || rows[0];
-    const titles = new Set(), duplicates = new Set();
-    for (const r of rows) {
-      if (titles.has(r.title)) duplicates.add(r.title);
-      titles.add(r.title);
-    }
+    const titles=new Set(), duplicates=new Set(), buttons=new Map();
     for (const row of rows) {
-      const btn = habitButton(list,row.path,null,()=>this.select(row,btn,true),"sj-p-item",true);
-      btn.setAttr("aria-pressed",String(row===selected));
-      btn.dataset.status=projectTone(row.status);
-      btn.title=row.path+" · "+reportStatusLabel(row.status);
-      btn.createSpan({cls:"sj-p-dot"});
-      const label=btn.createSpan();
-      label.createEl("strong",{text:row.title});
-      label.createEl("small",{text:duplicates.has(row.title) ? row.directory || t("根目录","Vault root") :
-        row.next ? plainExcerpt(row.next) : reportStatusLabel(row.status)});
+      if (titles.has(row.title)) duplicates.add(row.title);
+      titles.add(row.title);
     }
-    const current = list.querySelector('[aria-pressed="true"]');
+    const byGroup=insightGroups(rows.map(row=>({...row,section:itemSection(row)})),"section");
+    if (this.pendingFile && rows.some(r=>r.file===this.pendingFile)) {
+      this.file=this.pendingFile;
+      this.pendingFile=null;
+      this.showEnded=itemEnded(rows.find(r=>r.file===this.file));
+    }
+    const wanted=rows.find(r=>r.file===this.file) || rows.find(r=>r.path===this.positions.last);
+    if (this.showEnded===undefined) this.showEnded=!!(wanted && itemEnded(wanted));
+    const onlyEnded=byGroup.get("ended")?.length===rows.length;
+    for (const key of [...STORED_ITEM_GROUPS,"ended"]) {
+      const items=byGroup.get(key);
+      const create=()=>new InsightProjectForm(this.system,null,file=>selectNewItem(this.app,file),key).open();
+      if (!items) {
+        if (ITEM_GROUPS.includes(key) && !q && !this.filter && !this.labelFilter) {
+          habitButton(list,t("新建","New ")+itemGroupLabel(key),"plus",create,"sj-item-add");
+        }
+        continue;
+      }
+      const fold=key==="ended" && !onlyEnded && !q && !this.filter && !this.labelFilter;
+      const label=itemGroupLabel(key);
+      const header=fold ? habitButton(list,label,this.showEnded ? "chevron-down" : "chevron-right",()=>{
+        this.showEnded=!this.showEnded;
+        return this.list();
+      },"sj-item-heading") : list.createDiv({cls:"sj-item-heading",text:label});
+      header.createSpan({text:String(items.length),cls:"sj-item-count"});
+      if (ITEM_GROUPS.includes(key)) {
+        habitButton(header,t("新建","New ")+itemGroupLabel(key),"plus",create,"sj-h-icon",true);
+      }
+      if (fold) {
+        header.setAttr("aria-expanded",String(this.showEnded));
+        if (!this.showEnded) continue;
+      }
+      for (const row of items) {
+        const btn=habitButton(list,row.title,null,()=>this.select(row,btn,true),"sj-p-item",true);
+        btn.dataset.status=projectTone(row.status);
+        const first=row.labels[0];
+        const names=row.labels.map(labelName).join(t("、",", "));
+        btn.title=[row.path,names].filter(Boolean).join("\n");
+        if (first) labelStyle(btn,first);
+        habitIcon(btn,first?.icon || (row.group==="short" ? "target" : "layers"));
+        const text=btn.createSpan();
+        text.createEl("strong",{text:row.title});
+        const subtitle = duplicates.has(row.title) ? row.directory || t("根目录","Vault root") :
+          itemEnded(row) ? (row.completed || reportStatusLabel(row.status)) :
+          row.status!=="进行中" ? reportStatusLabel(row.status) :
+          row.group==="life" ? [names,row.start].filter(Boolean).join(" · ") :
+          row.due ? t("截止 ","Due ")+row.due : row.next ? plainExcerpt(row.next) : names;
+        if (subtitle) text.createEl("small",{text:subtitle});
+        buttons.set(row.file,btn);
+      }
+    }
+    const selected=wanted && buttons.has(wanted.file) ? wanted : rows.find(r=>r.file===buttons.keys().next().value);
+    const current=buttons.get(selected.file);
+
     if (current) {
       if (list.scrollHeight>list.clientHeight) list.scrollTop=Math.max(0,current.offsetTop-list.clientHeight/2);
       if (list.scrollWidth>list.clientWidth) list.scrollLeft=Math.max(0,current.offsetLeft-list.clientWidth/2);
@@ -3345,11 +3971,11 @@ class ProjectPanel {
     this.file = row.file;
     this.data = null;
     this.resumeBox = null;
-    for (const b of this.listEl.children) b.setAttr("aria-pressed",String(b===button));
+    for (const b of this.listEl.querySelectorAll(".sj-p-item")) b.setAttr("aria-pressed",String(b===button));
     if (explicit) this.positions.select(row.path);
     const host = this.detail;
     host.empty();
-    const loading=host.createDiv({cls:"sj-h-empty",text:t("正在读取项目…","Loading project…")});
+    const loading=host.createDiv({cls:"sj-h-empty",text:t("正在读取事项…","Loading item…")});
     try {
       const [raw,materials] = await Promise.all([
         this.app.vault.cachedRead(row.file),projectMaterials(this.app,row.file)
@@ -3362,13 +3988,13 @@ class ProjectPanel {
     } catch(error) {
       if (!valid()) return;
       host.empty();
-      host.createDiv({cls:"sj-h-empty",text:t("暂时无法读取项目，请刷新重试。","Could not load this project. Refresh to retry.")});
+      host.createDiv({cls:"sj-h-empty",text:t("暂时无法读取事项，请刷新重试。","Could not load this item. Refresh to retry.")});
       report(error);
     } finally { loading.remove(); }
   }
   edit(row,mode) {
     checkAccess(this.app,row.path);
-    const subject = {file:row.file,next:row.next,kind:"项目"};
+    const subject = {file:row.file,next:row.next,kind:"项目",group:row.group,completed:row.completed};
     new ContinueModal(this.system.plugin,mode,subject,()=>{
       if (mode==="记进展" && this.positions.places.get(row.file.path)?.path===row.file.path) {
         this.positions.places.delete(row.file.path);
@@ -3378,68 +4004,134 @@ class ProjectPanel {
     }).open();
   }
   statusMenu(row,event) {
-    const {file} = row;
-    const cache = this.app.metadataCache.getFileCache(file)?.frontmatter || {};
-    const old = cache[projectStatusKey(cache)];
     this.system.menu?.hide();
-    const menu = this.system.menu = new Menu();
-    const states = ["进行中","等待中","暂停","已完成"];
-    for (const status of states) menu.addItem(item => item.setTitle(reportStatusLabel(status))
-      .setIcon(status===row.status ? "check" : "circle").onClick(async ()=>{
-        if (status===row.status) return;
-        try {
-          checkAccess(this.app,file.path);
-          if (this.app.vault.getAbstractFileByPath(file.path)!==file) throw Error(t("项目文件已变动。","The project file changed."));
-          await this.app.fileManager.processFrontMatter(file,fm=>{
-            checkAccess(this.app,file.path);
-            const key=projectStatusKey(fm);
-            if (fm[key]!==old || (old!=null && typeof old!=="string"))
-              throw Error(t("状态已变动或格式特殊，请检查原文。","The status changed or uses a custom format. Check the original note."));
-            fm[key] = key==="状态" ? (status==="暂停" ? "已搁置" : status) : reportStatuses.get(status).toLowerCase();
-          });
-          this.filter = "";
-          if (this.view.section==="project") await this.view.refresh();
-        } catch(e) { report(e); }
-      }));
+    const menu=this.system.menu=new Menu();
+    for (const status of ["进行中","等待中","暂停","已完成"])
+      menu.addItem(item=>item.setTitle(reportStatusLabel(status)).setIcon(status===row.status ? "check" : "circle")
+        .onClick(()=>this.changeStatus(row,status).catch(report)));
     menu.showAtMouseEvent(event);
+  }
+  async changeStatus(row,status) {
+    if (status===row.status) return;
+    if (status==="已完成" && row.start>checkinToday())
+      throw Error(t("请选择不晚于今天的开始日期。","Set a start date no later than today."));
+    checkAccess(this.app,row.path);
+    if (this.app.vault.getAbstractFileByPath(row.path)!==row.file) throw Error(t("事项文件已变动。","The item file changed."));
+    const cache=this.app.metadataCache.getFileCache(row.file)?.frontmatter || {};
+    await this.app.fileManager.processFrontMatter(row.file,fm=>{
+      checkAccess(this.app,row.file.path);
+      const old=cache[projectStatusKey(cache)];
+      if (fm[projectStatusKey(fm)]!==old || (old!=null && typeof old!=="string") ||
+          String(fm[itemField(fm,"completed")] ?? "")!==String(cache[itemField(cache,"completed")] ?? ""))
+        throw Error(t("状态已变动或格式特殊，请检查原文。","The status changed or uses a custom format. Check the original note."));
+      setItemStatus(fm,status);
+    });
+    this.filter="";
+    this.showEnded=status==="已完成";
+    if (this.view.section==="project") await this.view.refresh();
   }
   render(host,row,timeline,materials) {
     const head = host.createDiv({cls:"sj-p-head"});
     const title = head.createDiv();
     const filename = habitButton(title,row.title,null,()=>this.positions.open(row.file,row.file),"sj-p-title");
-    filename.title = t("打开项目原文","Open project note")+" · "+row.path;
+    filename.title = t("打开事项原文","Open item note")+" · "+row.path;
     habitIcon(filename,"arrow-up-right");
-    title.createDiv({cls:"sj-p-directory",text:row.directory || t("根目录","Vault root")});
-    const status = habitButton(head,reportStatusLabel(row.status),null,event=>this.statusMenu(row,event),"sj-p-status");
+    const life=row.group==="life", ended=itemEnded(row);
+    const meta=title.createDiv({cls:"sj-item-meta"});
+    meta.createSpan({text:itemGroupLabel(row.group)});
+    meta.createSpan({text:row.directory || t("根目录","Vault root")});
+    if (row.labels.length) {
+      const labels=title.createDiv({cls:"sj-item-labels"});
+      for (const l of row.labels) {
+        const chip=labelChip(labels,l,()=>{
+          this.labelFilter=this.labelFilter==="id:"+l.id ? "" : "id:"+l.id;
+          this.labelSelect.value=this.labelFilter;
+          return this.list();
+        });
+        chip.setAttr("aria-pressed",String(this.labelFilter==="id:"+l.id));
+        chip.title=t("按标签筛选","Filter by label")+" · "+labelName(l);
+      }
+    }
+    const controls=head.createDiv({cls:"sj-h-actions"});
+    habitButton(controls,t("编辑事项","Edit item"),"pencil",()=>{
+      new InsightProjectForm(this.system,row,()=>{
+        this.filter=this.labelFilter=this.query="";
+        this.showEnded=true;
+        if (this.view.section==="project") return this.view.refresh();
+      }).open();
+    },"sj-h-icon",true);
+    const status=habitButton(controls,reportStatusLabel(row.status),null,event=>this.statusMenu(row,event),"sj-p-status");
     status.dataset.status=projectTone(row.status);
     status.setAttr("aria-haspopup","menu");
-    const dot = status.createSpan({cls:"sj-p-dot"});
-    status.prepend(dot);
+    status.prepend(status.createSpan({cls:"sj-p-dot"}));
     habitIcon(status,"chevron-down");
-    const next = host.createDiv({cls:"sj-p-plan"});
-    const line = next.createDiv({cls:"sj-p-line"});
-    const caption = line.createSpan();
-    habitIcon(caption,"arrow-right");
-    caption.createSpan({text:t("下一步","Next step")});
-    habitButton(line,t("更新下一步","Update next step"),"pencil",()=>this.edit(row,"更新下一步"),"sj-h-icon sj-p-next",true);
-    const task = next.createDiv({cls:"sj-p-intent",text:plainExcerpt(row.next) || t("还没写下一步","No next step yet")});
-    if (!row.next) task.addClass("is-empty");
-    const actions = next.createDiv({cls:"sj-p-actions"});
-    this.resume = habitButton(actions,t("继续项目","Resume project"),"play",()=>this.continueProject(),"sj-h-primary sj-p-resume");
-    habitButton(actions,t("记进展","Log progress"),"plus",()=>this.edit(row,"记进展"),"sj-p-progress");
-    this.resumeBox = actions.createSpan({cls:"sj-p-location"});
+    const days=new Set(timeline.filter(e=>e.when && e.when.slice(0,10)<=this.today).map(e=>e.when.slice(0,10)));
+    if (life && row.status!=="待开始" && row.start && row.start<=this.today) days.add(row.start);
+    if (row.completed && row.completed<=this.today) days.add(row.completed);
+    const sorted=[...days].sort(), last=sorted.at(-1);
+    const {start,end}=itemSpan(row,this.today,sorted[0],last);
+    const summary=host.createDiv({cls:"sj-item-summary"});
+    if (start) {
+      const range=summary.createSpan();
+      habitIcon(range,"calendar-days");
+      const until = !ended && end===this.today ? t("今天","Today") : end;
+      range.createSpan({text:start+(until && start!==end ? " – "+until : "")});
+      if (start<=end && start<=this.today && (!ended || row.completed))
+        summary.createSpan({text:t("持续 ","Span ")+reportDays(insightDays(start,end))});
+    }
+    if (!life && row.due && !ended) {
+      const due=summary.createSpan({text:t("截止 ","Due ")+row.due});
+      if (row.due<this.today) due.addClass("is-overdue");
+    }
+    summary.createSpan({text:t("有记录 "+days.size+" 天",reportDays(days.size)+" with entries")});
+    const cover=itemImage(this.app,row.path,row.cover);
+    if (cover) host.createEl("img",{cls:"sj-item-banner",attr:{src:this.app.vault.getResourcePath(cover),alt:cover.basename}});
+    const next = host.createDiv({cls:life || ended ? "sj-item-log" : "sj-p-plan"});
+    if (row.group==="short" && !ended && !row.next) {
+      const line=next.createDiv({cls:"sj-p-line"});
+      const caption=line.createSpan();
+      habitIcon(caption,"flag");
+      const remaining=row.due ? insightDays(this.today,row.due)-1 : null;
+      const label=remaining===null ? t("短期目标","Short-term goal") : remaining===0 ? t("今天截止","Due today") :
+        remaining>0 ? t("距截止还有 "+remaining+" 天",reportDays(remaining)+" left") : t("已过截止日 "+(-remaining)+" 天",reportDays(-remaining)+" overdue");
+      caption.createSpan({text:label});
+      habitButton(line,t("添加下一步","Add next step"),"pencil",()=>this.edit(row,"更新下一步"),"sj-p-next");
+      line.addClass("sj-item-countdown");
+    } else if (!life && !ended) {
+      const line = next.createDiv({cls:"sj-p-line"});
+      const caption = line.createSpan();
+      habitIcon(caption,"arrow-right");
+      caption.createSpan({text:t("下一步","Next step")});
+      habitButton(line,t("更新下一步","Update next step"),"pencil",()=>this.edit(row,"更新下一步"),"sj-h-icon sj-p-next",true);
+      const task = next.createDiv({cls:"sj-p-intent",text:plainExcerpt(row.next) || t("还没写下一步","No next step yet")});
+      if (!row.next) task.addClass("is-empty");
+    }
+    const actions=next.createDiv({cls:"sj-p-actions"});
+    if (life || ended) {
+      habitButton(actions,life ? t("记一笔","Add entry") : t("补记进展","Log progress"),"plus",()=>this.edit(row,"记进展"),"sj-h-primary");
+      this.resume=habitButton(actions,t("打开笔记","Open note"),"book-open",()=>this.continueProject(),"sj-p-progress");
+    } else {
+      this.resume=habitButton(actions,t("继续事项","Resume item"),"play",()=>this.continueProject(),"sj-h-primary sj-p-resume");
+      habitButton(actions,t("记进展","Log progress"),"plus",()=>this.edit(row,"记进展"),"sj-p-progress");
+    }
+    if (!ended && row.group!=="long" && row.start<=this.today)
+      habitButton(actions,life ? t("结束记录","Finish") : t("标为完成","Mark done"),"check",()=>this.changeStatus(row,"已完成"),"sj-item-finish");
+    this.resumeBox=actions.createSpan({cls:"sj-p-location"});
     this.updateResume();
-    const columns = host.createDiv({cls:"sj-p-columns"});
+    const columns=host.createDiv({cls:"sj-p-columns"});
     this.timeline(columns.createDiv({cls:"sj-p-timeline"}),row,timeline);
-    this.materials(columns.createDiv({cls:"sj-p-materials"}),row,materials);
+    if (!life || Object.values(materials).some(list=>list.length))
+      this.materials(columns.createDiv({cls:"sj-p-materials"}),row,materials);
+    else columns.addClass("sj-item-wide");
   }
+
   updateResume() {
     if (!this.data || !this.resumeBox) return;
     const {row,materials,timeline} = this.data;
     const saved = this.positions.resolve(row,materials);
     this.resumeBox.empty();
     const where = saved ? saved.file.basename+" · "+t("第 "+(saved.line+1)+" 行","Line "+(saved.line+1)) :
-      timeline.length ? t("最近一条进展","Latest update") : t("项目原文","Project note");
+      timeline.length ? t("最近一条进展","Latest update") : t("事项原文","Item note");
     if (saved) {
       habitIcon(this.resumeBox,"bookmark");
       this.resumeBox.createSpan({text:where});
@@ -3461,22 +4153,23 @@ class ProjectPanel {
       for (const entry of entries.slice(shown,shown+10)) {
         const btn=habitButton(list,entry.when+" "+entry.text.slice(0,80),null,()=>
           this.positions.open(row.file,row.file,entry.line),"sj-p-event",true);
-        btn.title=t("在原文中查看","View in project note");
+        btn.title=t("在原文中查看","View in item note");
         const when = entry.when || t("未注明日期","Undated");
         btn.createEl("time",{text:when.startsWith(this.today) ? t("今天","Today")+when.slice(10) : when});
         btn.createSpan({text:plainExcerpt(entry.text)});
+        itemThumbnails(btn,this.app,row.path,entry.text);
       }
       shown += 10;
       if (shown<entries.length) {
         const b=habitButton(list,t("更早的进展","Earlier updates"),"chevron-down",()=>{ b.remove(); more(); },"sj-p-more");
-      } else if (row.created) {
+      } else if (row.start) {
         const start = list.createDiv({cls:"sj-p-event sj-p-start"});
-        start.createEl("time",{text:row.created});
-        start.createSpan({text:t("创建项目","Project created")});
+        start.createEl("time",{text:row.start});
+        start.createSpan({text:t("开始","Started")});
       }
     };
     more();
-    if (!entries.length) habitButton(parent,t("记录第一条进展","Log a first update"),"plus",()=>this.edit(row,"记进展"),"sj-p-more");
+    if (!entries.length && row.group!=="life") habitButton(parent,t("记录第一条进展","Log a first update"),"plus",()=>this.edit(row,"记进展"),"sj-p-more");
   }
   materials(parent,row,data) {
     parent.createEl("h3",{text:t("相关资料","Related material")});
@@ -3518,7 +4211,7 @@ class ProjectPanel {
     }
     if (!count) {
       const empty = parent.createDiv({cls:"sj-p-empty"});
-      empty.createSpan({text:t("在其他笔记中插入 ","Link to this project from another note with ")});
+      empty.createSpan({text:t("在其他笔记中插入 ","Link to this item from another note with ")});
       empty.createEl("code",{text:"[["+(this.app.metadataCache.fileToLinktext?.(row.file,"",true) || row.title)+"]]"});
       empty.createSpan({text:t("，这里会自动收集关联内容。"," to see it here.")});
     }
@@ -3560,6 +4253,56 @@ function activityKeys(grid,cells,active=cells.at(-1)) {
   if (scroller.scrollWidth>scroller.clientWidth) scroller.scrollLeft=active.offsetLeft-scroller.clientWidth*.72;
 }
 
+// Write quick entries to the selected daily note so they remain useful outside JotElm.
+class QuickEntry extends Modal {
+  constructor(system,day) {
+    super(system.app);
+    this.system=system;
+    this.day=day;
+  }
+  onOpen() {
+    privacyByApp.get(this.app)?.popups?.add(this);
+    this.setTitle(t("记一笔","Add entry"));
+    const form=this.contentEl.createEl("form",{cls:"sj-root sj-dialog"});
+    const field=form.createEl("textarea",{attr:{rows:"4",required:"","aria-label":t("内容","Entry"),
+      placeholder:t("今天有什么值得记住的事？","What would you like to remember?")}});
+    const row=form.createDiv({cls:"sj-item-dates"});
+    const date=row.createEl("label",{text:t("记录日期","Date")}).createEl("input",{attr:{type:"date",value:this.day,
+      min:"1900-01-01",max:checkinToday(),required:""}});
+    const category=row.createEl("label",{text:t("分类","Category")}).createEl("select");
+    for (const key of ITEM_CATEGORIES) category.createEl("option",{text:itemCategoryLabel(key),attr:{value:key}});
+    category.value="life";
+    form.createEl("p",{text:t("会写入这一天日记的「随手记」。","Saves to Quick notes in this day's journal.")});
+    const save=form.createEl("button",{text:t("保存","Save"),cls:"sj-primary",attr:{type:"submit"}});
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const day=date.value, key=category.value;
+      const text=field.value.trim().replace(/\s*\r?\n\s*/g," ");
+      if (!text || save.disabled || !validCheckinDate(day) || day>checkinToday()) return;
+      save.disabled=true;
+      try {
+        const clock=day===checkinToday() ? moment().format("HH:mm")+" " : "";
+        const line="- "+clock+text+" #"+t(CATEGORY_LABELS[key][0],key)+" ^"+stamp();
+        const {plugin}=this.system;
+        await plugin.serialize(async()=>{
+          const file=await plugin.dayFile(day);
+          await this.app.vault.process(file,source=>{
+            checkAccess(this.app,file.path);
+            return appendSection(source,"随手记",line);
+          });
+        });
+        this.close();
+        new Notice(t("已记入 "+day+" 的日记","Saved in the journal for "+day),1800);
+      } catch (error) { report(error); save.disabled=false; }
+    };
+    field.focus();
+  }
+  onClose() {
+    privacyByApp.get(this.app)?.popups?.delete(this);
+    this.contentEl.empty();
+  }
+}
+
 class CheckinReportView extends ItemView {
   constructor(leaf,system) {
     super(leaf);
@@ -3570,10 +4313,6 @@ class CheckinReportView extends ItemView {
     this.revision = 0;
     this.page = "calendar";
     this.month = system.day().slice(0,7);
-    this.period = "月";
-    this.metric = "rate";
-    this.drill = [];
-    this.offset = 0;
     this.goalId = "";
     this.today = checkinToday();
   }
@@ -3595,7 +4334,6 @@ class CheckinReportView extends ItemView {
   }
   onDayChanged(date) {
     this.month = date.slice(0,7);
-    if (this.page === "review" && this.period === "月") this.syncMonth();
     if (this.section==="checkin") this.refresh();
   }
   switchSection(key) {
@@ -3612,8 +4350,11 @@ class CheckinReportView extends ItemView {
       b.setAttr("aria-pressed",String(key===this.section));
     }
     const actions=nav.createDiv({cls:"sj-h-actions"});
-    if (this.section==="project") habitButton(actions,t("新建项目","New project"),"plus",()=>new InsightProjectForm(this.app).open(),"sj-h-icon",true);
-    habitButton(actions,this.section==="project" ? t("项目使用说明","About projects") : t("统计说明","About this report"),"info",()=>insightHelp(this.app,this.section),"sj-h-icon",true);
+    if (this.section==="project") {
+      habitButton(actions,t("新建事项","New item"),"plus",()=>new InsightProjectForm(this.system,null,file=>selectNewItem(this.app,file)).open(),"sj-h-icon",true);
+      habitButton(actions,t("管理标签","Manage labels"),"tags",()=>new ItemLabelsModal(this.system).open(),"sj-h-icon",true);
+    }
+    habitButton(actions,this.section==="project" ? t("事项使用说明","About items") : t("统计说明","About this report"),"info",()=>insightHelp(this.app,this.section),"sj-h-icon",true);
     if (this.section!=="checkin") habitButton(actions,t("刷新报表","Refresh report"),"refresh-cw",()=>{
       this.system.index.reset();
       return this.refresh();
@@ -3632,7 +4373,7 @@ class CheckinReportView extends ItemView {
       host.dataset.section=section;
       const page=host.createDiv({cls:"sj-h-page"});
       this.renderReportTabs(page);
-      page.createDiv({cls:"sj-h-empty",text:t("正在整理","Loading ")+(section==="project"?t("项目","projects"):t("笔记","notes"))+"…"});
+      page.createDiv({cls:"sj-h-empty",text:t("正在整理","Loading ")+reportSectionLabel(section)+"…"});
     }
     try {
       const rows=await this.system.index.rows(section);
@@ -3657,16 +4398,9 @@ class CheckinReportView extends ItemView {
     }
   }
 
-  syncMonth() {
-    const months = d => Number(d.slice(0,4))*12 + Number(d.slice(5,7));
-    this.offset = Math.min(0, months(this.month) - months(checkinToday()));
-  }
-
   switchPage(page) {
     if (this.page === page) return;
     this.page = page;
-    this.detailStats = false;
-    if (page === "review" && this.period === "月") this.syncMonth();
     this.contentEl.scrollTop = 0;
     this.refresh();
   }
@@ -3676,9 +4410,8 @@ class CheckinReportView extends ItemView {
     const focus = habitFocus(host);
     const top = host.scrollTop;
     const today = checkinToday();
-    if (today !== this.today) {
-      if (!this.system.selectedDate && this.month === this.today.slice(0,7)) this.month = today.slice(0,7);
-      if (this.period === "月") this.syncMonth();
+    if (today!==this.today && !this.system.selectedDate && this.month===this.today.slice(0,7)) {
+      this.month=today.slice(0,7);
     }
     this.today = today;
     const revision=++this.revision;
@@ -3695,16 +4428,8 @@ class CheckinReportView extends ItemView {
     this.renderReportTabs(page);
     const topbar = page.createDiv({cls:"sj-h-row sj-h-toolbar"});
     habitTabs(topbar,[["calendar",t("月历","Calendar"),"calendar-days"],["backs",t("贴纸册","Sticker journal"),"book-open"],
-      ["review",t("回顾","Review"),"chart-spline"]],this.page,p => this.switchPage(p));
+      ["review",t("回顾","Review"),"footprints"]],this.page,p => this.switchPage(p));
     const actions = topbar.createDiv({cls:"sj-h-actions"});
-    if (this.page==="review" && all.length && !this.system.loadError) {
-      habitButton(actions,this.detailStats ? t("返回足迹","Back to activity") : t("统计详情","Detailed stats"),
-        this.detailStats?"arrow-left":"chart-spline",()=>{
-          this.detailStats=!this.detailStats;
-          host.scrollTop=0;
-          this.refresh();
-        },"sj-h-more-stats");
-    }
     habitButton(actions,t("管理目标","Manage goals"),"sliders-horizontal",() => this.system.manage(),"sj-h-manage");
     if (this.system.loadError) {
       page.createDiv({cls:"sj-h-empty",text:this.system.loadError.message});
@@ -3889,50 +4614,29 @@ class CheckinReportView extends ItemView {
     const legend = page.createDiv({cls:"sj-h-key"});
     legend.createSpan({cls:"sj-h-tip",text:t("点日期看清单 · 单击打卡 · 双击翻面 · 拖动改期 · 右键更多","Click a date for its list · Click to check in · Double-click to flip · Drag to move · Right-click for more")});
     legend.createSpan({text:t("灰色待完成 · 彩色已打卡","Gray means pending · Color means done")});
-    if (this.system.goals.length) this.lanes(page,start,end,true);
+    if (this.system.goals.length) this.calendarKey(page,start,end);
   }
 
-  lanes(page,start,end,monthly) {
-    const head = page.createDiv({cls:"sj-h-row sj-h-lanehead"});
-    const heading = head.createDiv({cls:"sj-h-actions"});
-    heading.createEl("h3",{text:monthly ? t("我的冰箱贴","My stickers") : t("目标对比","Compare goals")});
+  calendarKey(page,start,end) {
+    const head = page.createDiv({cls:"sj-h-row sj-m-key-head"});
+    head.createEl("h3",{text:t("我的冰箱贴","My stickers")});
     if (this.goalId) habitButton(head,t("清除筛选","Clear filter"),"x",() => { this.goalId=""; this.refresh(); });
     else habitButton(head,t("添加目标","Add goal"),"plus",() => this.system.addGoal(),"sj-h-add");
     const rows = this.system.goals.map(g => {
       const s = checkinStats([g],start,end);
       return {g,s};
     }).filter(({g,s}) => !g.archived || s.planned || g.id===this.goalId);
-    if (!monthly) {
-      rows.sort((a,b) => b.s.done - a.s.done);
-      const pending = rows.filter(({g,s}) => !g.archived && s.done<s.planned && (!this.goalId || this.goalId===g.id));
-      const missed = pending.reduce((n,{s}) => n+s.planned-s.done,0);
-      if (missed) heading.createSpan({text:t(pending.length+" 个目标待跟进 · 共 "+missed+" 次未完成",reportCount(pending.length,"goal")+" · "+reportCount(missed,"missed check-in"))});
-    }
-    const list = page.createDiv({cls:monthly ? "sj-m-key" : "sj-h-lanes"});
+    const list = page.createDiv({cls:"sj-m-key"});
     for (const {g,s} of rows) {
       const label = g.name+" · "+s.done+" / "+s.planned+t(" 次 · "," · ")+(this.goalId===g.id ? t("取消筛选","Clear filter") : t("只看此目标","Show only this goal"));
       const row = habitButton(list,label,null,() => {
         this.goalId = this.goalId===g.id ? "" : g.id;
         this.refresh();
-      },monthly ? "sj-m-pair" : "sj-h-lane",true);
-      row.style.setProperty("--habit",habitColor(this.system,g));
+      },"sj-m-pair",true);
       row.setAttr("aria-pressed",String(this.goalId===g.id));
-      const title = row.createSpan({cls:"sj-h-lanename"});
+      const title = row.createSpan({cls:"sj-m-key-name"});
       goalMagnet(title,g);
       title.createSpan({text:g.name+(g.archived ? t(" · 已归档"," · Archived") : "")});
-      if (monthly) continue;
-      {
-        const tape = row.createSpan({cls:"sj-h-tape"});
-        for (const part of habitBuckets(s.days).buckets) {
-          const mark = tape.createSpan();
-          if (part.planned) {
-            mark.style.setProperty("--amount",Math.round(part.done*100/part.planned)+"%");
-            mark.title = part.start+(part.end!==part.start ? t(" 至 "," to ")+part.end : "")+" · "+part.done+"/"+part.planned+t(" 次","");
-          } else mark.addClass("sj-h-rest");
-        }
-      }
-      row.createSpan({text:s.done+" / "+s.planned,cls:"sj-h-numbers"});
-      row.createEl("strong",{text:habitPercent(s)});
     }
     if (!rows.length) list.createDiv({cls:"sj-h-empty",text:t("这段时间没有计划中的目标。","No goals scheduled for this period.")});
   }
@@ -3946,13 +4650,8 @@ class CheckinReportView extends ItemView {
     return earliest;
   }
 
-  range(goals,today) {
-    return reportRange(this.period,this.offset,this.custom,today,this.earliestDay(goals,today));
-  }
-
   review(page,goals) {
     if (!goals.length) return;
-    if (this.detailStats) return this.reviewDetails(page,goals);
     const all=this.system.goals.slice().sort((a,b)=>Number(a.archived)-Number(b.archived));
     this.collection(page,all);
     const section=page.createDiv({cls:"sj-h-footprints"});
@@ -4010,10 +4709,9 @@ class CheckinReportView extends ItemView {
       const count=checkinCount(goal,this.today);
       const current=visibleFinish(goal);
       const finish=unlockedAt(goal) ? finishLabel(current) : t("未解锁","Locked");
-      const short=current.key==="anniversary" ? t("纪念款",finish) : finish;
-      const status=short+" · "+t(count+" 次",insightNumber(count));
+      const status=finish+" · "+t(count+" 天",insightNumber(count));
       const label=goal.name+(goal.archived ? t("（已归档）"," (archived)") : "");
-      const title=label+" · "+finish+" · "+t(count+" 次 · 查看外观",reportCount(count,"check-in")+" · View finishes");
+      const title=label+" · "+finish+" · "+t(count+" 天 · 查看外观",reportCount(count,"check-in")+" · View finishes");
       const btn=habitButton(shelf,title,null,
         ()=>this.system.showFinishes(goal.id),"sj-h-collect",true);
       if (!unlockedAt(goal)) btn.addClass("is-locked");
@@ -4067,183 +4765,6 @@ class CheckinReportView extends ItemView {
     const days=insightDays(start,end);
     for (let i=stats.days.length;i<days;i++) grid.createSpan({cls:"sj-r-future"});
     activityKeys(grid,cells,chosen);
-  }
-
-  reviewDetails(page,goals) {
-    const [start,end] = this.range(goals,this.today);
-    if (this.period === "月") this.month = start.slice(0,7);
-    const tools = page.createDiv({cls:"sj-h-row sj-h-filters"});
-    const group = tools.createDiv({cls:"sj-h-actions"});
-    if (this.drill.length) {
-      habitButton(group,t("返回上一级","Go back"),"chevron-left",() => {
-        Object.assign(this,this.drill.pop());
-        this.refresh();
-      },"sj-h-reset");
-    }
-    const range = group.createEl("select",{attr:{"aria-label":t("统计周期","Report period")}});
-    for (const period of ["周","月","季","半年","年","全部","自定义"]) {
-      range.createEl("option",{text:t(period.length===1 || period==="半年" ? "按"+period : period,reportPeriodName(period)),attr:{value:period}});
-    }
-    range.value = this.period;
-    range.onchange = () => {
-      this.drill.length = 0;
-      if (range.value === "自定义") this.custom ||= [start,end];
-      this.period = range.value;
-      this.offset = 0;
-      this.refresh();
-    };
-    if (this.period === "自定义") {
-      const dates = (this.draft || this.custom).map((value,index) => {
-        if (index) group.createSpan({text:t("至","to")});
-        const el = group.createEl("input",{attr:{type:"date",min:"1900-01-01",max:this.today,value,"aria-label":index ? t("截至日期","End date"):t("起始日期","Start date")}});
-        el.oninput = () => { this.draft = dates.map(d => d.value); };
-        return el;
-      });
-      habitButton(group,t("应用","Apply"),null,() => {
-        const [a,b] = dates.map(e => e.value);
-        if (!validCheckinDate(a) || !validCheckinDate(b) || a>b || b>this.today) throw Error(t("请选择截至今天的有效日期范围。","Choose a valid date range ending today or earlier."));
-        this.drill.length = 0;
-        this.custom = [a,b];
-        this.draft = null;
-        this.refresh();
-      },"sj-h-reset");
-    } else {
-      const move = n => { this.offset += n; this.refresh(); };
-      if (this.period !== "全部") habitArrow(group,t("上一期","Previous period"),-1,() => move(-1),start <= "1900-01-01");
-      group.createSpan({cls:"sj-h-datelabel",text:start===end ? start : start+" — "+(start.slice(0,4)===end.slice(0,4) ? end.slice(5) : end)});
-      if (this.period !== "全部") habitArrow(group,t("下一期","Next period"),1,() => move(1),!this.offset);
-    }
-    this.picker(tools);
-    const stats = checkinStats(goals,start,end);
-    const byDay = stats.days;
-    const summary = page.createDiv({cls:"sj-h-overview"});
-    const main = summary.createDiv();
-    main.createDiv({text:t("计划完成率","Completion rate")});
-    main.createEl("strong",{text:habitPercent(stats)});
-    main.createSpan({text:stats.done+" / "+stats.planned+t(" 次","")});
-    const values = summary.createDiv({cls:"sj-h-totals"});
-    for (const [label,value] of [[t("打卡天数","Active days"),stats.activeDays],[t("全勤","Perfect days"),stats.fullDays],
-      [end === this.today ? t("当前连续","Current streak") : t("期末连续","Ending streak"),stats.current],[t("最长连续","Best streak"),stats.best]]) {
-      const item = values.createDiv();
-      item.createSpan({text:label});
-      item.createEl("b",{text:reportDays(value)});
-    }
-    summary.title = t("按计划日统计，完成任意一项即可延续。未安排的日期不计入分母，也不会打断连续天数。","Complete any goal on a scheduled day to keep your streak. Unscheduled days do not affect the rate or break a streak.");
-    if (stats.planned) {
-      this.plot(page,byDay);
-      if (byDay.length>31) this.heatmap(page,byDay);
-    } else page.createDiv({cls:"sj-h-empty",text:t("这段时间还没有打卡计划。","No check-ins scheduled for this period.")});
-    if (this.system.goals.length) this.lanes(page,start,end,false);
-  }
-
-  plot(page,days) {
-    const {unit,buckets} = habitBuckets(days);
-    const box = page.createDiv({cls:"sj-h-plot"});
-    const head = box.createDiv({cls:"sj-h-row"});
-    const rate = this.metric === "rate";
-    const max = rate ? 100 : Math.max(1,...buckets.map(p => p.done));
-    const group = head.createDiv({cls:"sj-h-actions"});
-    group.createEl("h3",{text:t("打卡趋势","Check-in trends")});
-    habitTabs(group,[["rate",t("完成率","Rate")],["count",t("次数","Count")]],this.metric,metric => {
-      this.metric = metric;
-      this.refresh();
-    });
-    const hint = reportInterval(unit)+t(" · 不计休息日"," · Excludes rest days");
-    const info = head.createSpan({text:hint});
-    const area = box.createDiv({cls:"sj-h-plotarea"});
-    for (const n of new Set([max,Math.round(max/2),0])) {
-      const line = area.createDiv({cls:"sj-h-guide"});
-      line.style.bottom = 100*n/max+"%";
-      line.createSpan({text:n+(rate ? "%" : t(" 次",""))});
-    }
-    const svg = (parent,tag,params) => {
-      const node = parent.ownerDocument.createElementNS("http://www.w3.org/2000/svg",tag);
-      for (const [k,v] of Object.entries(params)) node.setAttribute(k,v);
-      parent.appendChild(node);
-      return node;
-    };
-    const chart = svg(area,"svg",{viewBox:"0 0 1000 100",preserveAspectRatio:"none","aria-hidden":"true"});
-    let points = [];
-    const finish = () => {
-      if (points.length>=2) {
-        const d = "M"+points.join(" L");
-        svg(chart,"path",{d:d+" L"+points.at(-1)[0]+" 100 L"+points[0][0]+" 100 Z",fill:"currentColor",opacity:".09"});
-        svg(chart,"path",{d,stroke:"currentColor","stroke-width":2,"stroke-linejoin":"round",fill:"none","vector-effect":"non-scaling-stroke"});
-      }
-      points = [];
-    };
-    const stride = Math.ceil(buckets.length/6);
-    buckets.forEach((p,i) => {
-      const text = (p.start===p.end ? p.start : p.start+t(" 至 "," to ")+p.end)+" · "+
-        (p.planned ? p.done+"/"+p.planned+t(" 次 · "," · ")+habitPercent(p) : t("休息日","Rest day"));
-      const item = habitButton(area,text,null,() => {
-        if (unit==="天") return this.system.openDay(p.start);
-        this.drill.push({period:this.period,offset:this.offset,custom:this.custom,draft:this.draft});
-        this.period = "自定义";
-        this.custom = [p.start,p.end];
-        this.draft = null;
-        this.refresh();
-      },"sj-h-point",true);
-      if (p.planned) {
-        const y = 100*(1-p.done/(rate ? p.planned : max));
-        points.push([1000*(i+.5)/buckets.length,y]);
-        item.createEl("i").style.top = y+"%";
-      } else finish();
-      item.onfocus = item.onmouseenter = () => info.setText(text);
-      item.onblur = item.onmouseleave = () => info.setText(hint);
-      if (i%stride===0) item.createSpan({text:unit==="年" ? p.start.slice(0,4) : unit==="月" ?
-        reportMonthLabel(Number(p.start.slice(5,7))) : p.start.slice(5).replace("-","/")});
-    });
-    finish();
-  }
-
-  heatmap(page,days) {
-    const slice = days.slice(-366);
-    const header = page.createDiv({cls:"sj-h-row sj-h-heathead"});
-    header.createEl("h3",{text:t("打卡热力图","Check-in heatmap")});
-    const hint = (days.length>slice.length ? t("最近 366 天 · ","Last 366 days · ") : "")+t("颜色越深，完成率越高","Darker colors mean higher completion");
-    const info = header.createSpan({text:hint});
-    const pad = moment(slice[0].date,dayFormat).isoWeekday()-1;
-    const weeks = Math.ceil((slice.length+pad)/7);
-    const map = page.createDiv({cls:"sj-h-map"});
-    const labels = map.createDiv({cls:"sj-h-weeklabels"});
-    for (let i=0;i<7;i++) labels.createSpan({text:weekdayLabel(i,true)});
-    const scroll = map.createDiv({cls:"sj-h-mapscroll"});
-    const table = scroll.createDiv();
-    table.style.setProperty("--weeks",String(weeks));
-    table.style.minWidth = weeks*(weeks<=16 ? 40 : 12)+"px";
-    const axis = table.createDiv({cls:"sj-h-axis"});
-    let last = -3;
-    for (let i=0;i<weeks;i++) {
-      const date = slice[Math.max(0,i*7-pad)].date;
-      const tick = axis.createSpan();
-      if (weeks<=16) tick.setText(date.slice(5).replace("-","/"));
-      else if (i-last >= 3 && i<weeks-1 && (!i || Number(date.slice(8))<=7)) {
-        tick.setText(reportMonthLabel(Number(date.slice(5,7))));
-        last = i;
-      }
-    }
-    const grid = table.createDiv({cls:"sj-h-heat"});
-    for (let i=0;i<pad;i++) grid.createSpan();
-    const cells = slice.map(d => {
-      const text = d.date+" · "+(d.planned ? d.done+"/"+d.planned+t(" 次 · "," · ")+habitPercent(d) : t("休息日","Rest day"));
-      const b = habitButton(grid,text,null,() => this.system.openDay(d.date),"sj-h-tile",true);
-      b.onfocus = b.onmouseenter = () => info.setText(text);
-      b.onblur = b.onmouseleave = () => info.setText(hint);
-      if (d.planned) b.style.setProperty("--amount",Math.round(100*d.done/d.planned)+"%");
-      else b.addClass("sj-h-rest");
-      if (d.date===this.system.day()) b.setAttr("aria-current","date");
-      return b;
-    });
-    // DOM order goes down the heatmap by days, then across by weeks.
-    let current = cells.find(c => c.hasAttribute("aria-current")) || cells.at(-1);
-    for (const cell of cells) cell.tabIndex = cell===current ? 0 : -1;
-    scroll.scrollLeft = current.offsetLeft - scroll.clientWidth/2;
-    grid.onfocusin = e => { current.tabIndex=-1; current=e.target; current.tabIndex=0; };
-    grid.onkeydown = e => {
-      const delta = {ArrowUp:-1,ArrowDown:1,ArrowLeft:-7,ArrowRight:7}[e.key];
-      if (delta) { e.preventDefault(); cells[cells.indexOf(current)+delta]?.focus(); }
-    };
   }
 }
 
@@ -4320,7 +4841,7 @@ class JournalHistory extends ItemView {
     this.limit = 20;
   }
   getViewType() { return HISTORY_VIEW; }
-  getDisplayText() { return t("问题与项目","Questions and projects"); }
+  getDisplayText() { return t("问题与事项","Questions and items"); }
   getIcon() { return "layers"; }
   async onOpen() {
     this.plugin.panels.add(this);
@@ -4335,7 +4856,7 @@ class JournalHistory extends ItemView {
     const header = root.createDiv({cls:"sj-history-bar"});
     const modes = header.createEl("nav",{cls:"sj-history-modes",attr:{"aria-label":this.getDisplayText()}});
     this.modeButtons = new Map();
-    for (const [mode,label,icon] of [["问题",t("问题","Questions"),"lightbulb"],["项目",t("项目","Projects"),"layers"]]) {
+    for (const [mode,label,icon] of [["问题",t("问题","Questions"),"lightbulb"],["项目",t("事项","Items"),"layers"]]) {
       this.modeButtons.set(mode,button(modes,label,() => {
         this.mode = mode;
         this.query = "";
@@ -4365,24 +4886,24 @@ class JournalHistory extends ItemView {
     this.feed.empty();
     for (const [mode,b] of this.modeButtons) b.setAttr("aria-pressed",String(this.mode === mode));
     this.contextButton.hidden = this.mode !== "问题";
-    const hint = t("搜索"+this.mode+"正文",this.mode === "问题" ? "Search questions" : "Search projects");
+    const hint = this.mode === "问题" ? t("搜索问题正文","Search questions") : t("搜索事项正文","Search items");
     this.search.placeholder = hint;
     this.search.setAttr("aria-label",hint);
     const pages = [...this.plugin.contexts.values()].filter(p => p.kind === this.mode &&
       [p.file.basename,p.text].some(text => text.toLocaleLowerCase().includes(this.query)));
     pages.sort((a,b) => b.file.stat.mtime - a.file.stat.mtime);
     if (!pages.length) this.feed.createEl("p",{cls:"sj-empty",text:this.query ? t("没有找到匹配的页面。","No matching pages.") :
-      this.mode === "问题" ? t("还没有问题，可以新建一个问题页。","Create a question to start your list.") : t("类型为「项目」的笔记会自动汇集到这里。","Notes with type set to project appear here.")});
+      this.mode === "问题" ? t("还没有问题，可以新建一个问题页。","Create a question to start your list.") : t("类型为「事项」或「项目」的笔记会自动汇集到这里。","Notes with type set to item or project appear here.")});
     for (const page of pages.slice(0,this.limit)) {
       const card = this.feed.createEl("article",{cls:"sj-page-card"});
       button(card,page.file.basename,() => this.plugin.app.workspace.getLeaf("tab").openFile(page.file),{cls:"sj-page-title"});
       const project = page.kind === "项目";
       if (page.latest) card.createEl("p",{cls:"sj-page-excerpt",text:(project ? t("上次进展　","Last update · ") : t("最近判断　","Latest assessment · ")) + plainExcerpt(page.latest)});
-      if (project && page.next) card.createEl("p",{cls:"sj-next",text:t("下一步　","Next step · ") + page.next});
+      if (project && page.group!=="life" && page.next) card.createEl("p",{cls:"sj-next",text:t("下一步　","Next step · ") + page.next});
       const actions = card.createDiv({cls:"sj-actions"});
       const action = project ? "记进展" : "补判断";
-      button(actions,actionLabel(action),() => new ContinueModal(this.plugin,action,page).open(),{icon:"pencil"});
-      if (project) button(actions,actionLabel("更新下一步"),() => new ContinueModal(this.plugin,"更新下一步",page).open(),{icon:"arrow-right"});
+      button(actions,page.group==="life" ? t("记一笔","Add entry") : actionLabel(action),() => new ContinueModal(this.plugin,action,page).open(),{icon:"pencil"});
+      if (project && page.group!=="life") button(actions,actionLabel("更新下一步"),() => new ContinueModal(this.plugin,"更新下一步",page).open(),{icon:"arrow-right"});
     }
     if (pages.length > this.limit) button(this.feed,t("查看更多","Show more"),() => { this.limit += 20; this.refresh(); },{cls:"sj-more"});
   }
@@ -4585,6 +5106,7 @@ class FolderBrowser extends Component {
     this.operating = false;
     const saved = this.app.loadLocalStorage(BROWSER_SETTINGS) || {};
     this.options = {
+      enabled: saved.enabled !== false,
       view: Object.hasOwn(VIEWS,saved.view) ? saved.view : "cards",
       sort: Object.hasOwn(SORTS,saved.sort) ? saved.sort : "modified",
       recursive: saved.recursive !== false,
@@ -4604,18 +5126,32 @@ class FolderBrowser extends Component {
     });
   }
 
+  setEnabled(enabled) {
+    if (this.options.enabled === enabled) return;
+    this.options.enabled = enabled;
+    if (!enabled) this.teardown();
+    this.persist();
+  }
+
   onload() {
     const {workspace,vault,metadataCache} = this.app;
     localizedCommand(this.plugin,{
       id:"folder-browser", name:() => t("打开或收起文件夹笔记列表","Toggle folder note list"),
-      callback:() => {
-        if (this.folder) return this.collapsed ? this.open(this.folder) : this.collapse();
-        const last = this.previousPath && vault.getAbstractFileByPath(this.previousPath);
-        this.open(last instanceof TFolder ? last : workspace.getActiveFile()?.parent || vault.getRoot());
+      checkCallback:checking => {
+        if (!this.options.enabled) return false;
+        if (checking) return true;
+        if (this.folder) {
+          if (this.collapsed) this.open(this.folder);
+          else this.collapse();
+        } else {
+          const last = this.previousPath && vault.getAbstractFileByPath(this.previousPath);
+          this.open(last instanceof TFolder ? last : workspace.getActiveFile()?.parent || vault.getRoot());
+        }
+        return true;
       }
     });
     this.registerEvent(workspace.on("file-menu",(menu,file) => {
-      if (file instanceof TFolder) menu.addItem(item => item.setTitle(t("在中栏查看笔记","Show notes in middle pane"))
+      if (this.options.enabled && file instanceof TFolder) menu.addItem(item => item.setTitle(t("在中栏查看笔记","Show notes in middle pane"))
         .setIcon("panel-left-open").onClick(() => this.open(file)));
     }));
     this.registerDomEvent(document,"click",e => this.onFolderClick(e),{capture:true});
@@ -4642,7 +5178,7 @@ class FolderBrowser extends Component {
       if (this.folder && this.lastDay !== moment().format(dayFormat)) this.schedule();
     },60000));
     workspace.onLayoutReady(() => {
-      if (!this.plugin.live || !this.restore || this.folder) return;
+      if (!this.plugin.live || !this.options.enabled || !this.restore || this.folder) return;
       const folder = vault.getAbstractFileByPath(this.previousPath);
       if (folder instanceof TFolder && !hiddenPath(this.app,folder.path)) this.open(folder,this.collapsed);
     });
@@ -4666,7 +5202,7 @@ class FolderBrowser extends Component {
     this.schedule(true);
   }
   onFolderClick(e) {
-    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (!this.options.enabled || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     const row = e.target.closest?.('.workspace-leaf-content[data-type="file-explorer"] .nav-folder-title[data-path]');
     if (!row || e.target.closest("input,textarea,[contenteditable=true],button,.collapse-icon,.nav-folder-collapse-indicator")) return;
     const folder = this.app.vault.getAbstractFileByPath(row.dataset.path);
@@ -4674,6 +5210,8 @@ class FolderBrowser extends Component {
   }
 
   open(folder, collapsed = false) {
+    // Unlock callbacks and menus can outlive the preference that opened them.
+    if (!this.options.enabled) return;
     const locked=hiddenPath(this.app,folder.path);
     if (locked) return this.plugin.privacy.request(locked,"unlock",()=>this.open(folder,collapsed));
     if (!this.panel) this.build();
@@ -5850,6 +6388,12 @@ class FormatSettings extends PluginSettingTab {
   display() {
     this.containerEl.empty();
     renderLanguageSetting(this);
+    const browser=this.toolbar.plugin.folderBrowser;
+    if (browser) new Setting(this.containerEl)
+      .setName(t("启用文件夹笔记列表","Enable folder note list"))
+      .setDesc(t("点击文件夹时，在中栏显示笔记列表。关闭后使用 Obsidian 原生文件列表。此设置仅保存在本机的当前仓库。",
+        "Click a folder to show its notes in a middle pane. Turn this off to use Obsidian’s file explorer. Saved locally for this vault."))
+      .addToggle(toggle=>toggle.setValue(browser.options.enabled).onChange(value=>browser.setEnabled(value)));
     const privacy=this.toolbar.plugin.privacy;
     if (privacy) {
       new Setting(this.containerEl).setName(t("隐私保护","Privacy")).setHeading();
@@ -8025,3 +8569,5 @@ class FolderEncryption {
 }
 
 module.exports = Journal;
+
+/* nosourcemap */
